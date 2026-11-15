@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-import { unreachable, warn } from "../shared/util.js";
+import { createPromiseCapability, unreachable, warn } from "../shared/util.js";
 import { WasmLoader } from "./wasm_loader.js";
 
 class WasmImage {
@@ -22,10 +22,6 @@ class WasmImage {
   static #options = { useWasm: true, useWorkerFetch: true, wasmUrl: null };
 
   #modulePromise = null;
-
-  _filename = null;
-
-  _noWasmFilename = null;
 
   static setOptions({ getHandler, useWasm, useWorkerFetch, wasmUrl }) {
     WasmImage.#options = { getHandler, useWasm, useWorkerFetch, wasmUrl };
@@ -42,13 +38,15 @@ class WasmImage {
     }
   }
 
-  constructor() {
+  constructor(filename, noWasmFilename) {
     if (
       (typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING")) &&
       this.constructor === WasmImage
     ) {
       unreachable("Cannot initialize WasmImage.");
     }
+    this._filename = filename;
+    this._noWasmFilename = noWasmFilename;
     // Keep track of the instances for `cleanup` purposes.
     WasmImage.#instances.add(this);
   }
@@ -70,7 +68,7 @@ class WasmImage {
 
   _getModule(ImageDecoder) {
     if (!this.#modulePromise) {
-      const { promise, resolve } = Promise.withResolvers();
+      const { promise, resolve } = createPromiseCapability();
       this.#modulePromise = Promise.race([
         promise,
         ImageDecoder({

@@ -21,10 +21,12 @@ import {
   AbortException,
   AnnotationMode,
   assert,
+  createPromiseCapability,
   getVerbosityLevel,
   info,
   isNodeJS,
   makeObj,
+  noopFn,
   RenderingIntentFlag,
   setVerbosityLevel,
   shadow,
@@ -151,9 +153,6 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   `getOperatorList`, `getTextContent`, and `RenderTask`, when the associated
  *   PDF data cannot be successfully parsed, instead of attempting to recover
  *   whatever possible of the data. The default value is `false`.
- * @property {number} [maxImageSize] - The maximum allowed image size in total
- *   pixels, i.e. width * height. Images above this value will not be rendered.
- *   Use -1 for no limit, which is also the default value.
  * @property {boolean} [isOffscreenCanvasSupported] - Determines if we can use
  *   `OffscreenCanvas` in the worker. Primarily used to improve performance of
  *   image conversion/rendering.
@@ -206,7 +205,9 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   and wasm files in the main-thread.
  *   The default value is {DOMBinaryDataFactory}.
  * @property {boolean} [enableHWA] - Enables hardware acceleration for
- *   rendering. The default value is `false`.
+ *   rendering. The default value is `true`.
+ * @property {boolean} [enableWebGPU] - Enables WebGPU rendering.
+ *   The default value is `true`.
  * @property {object} [pagesMapper] - The pages mapper that will be used to map
  *   page ids and page numbers. It's used when the page order is changed or some
  *   pages are removed, cloned, etc.
@@ -237,7 +238,9 @@ function getDocument(src = {}) {
   const rangeTransport =
     src.range instanceof PDFDataRangeTransport ? src.range : null;
   const rangeChunkSize =
-    Number.isInteger(src.rangeChunkSize) && src.rangeChunkSize > 0
+    (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) &&
+    Number.isInteger(src.rangeChunkSize) &&
+    src.rangeChunkSize > 0
       ? src.rangeChunkSize
       : 2 ** 16;
   let worker = src.worker instanceof PDFWorker ? src.worker : null;
@@ -255,10 +258,6 @@ function getDocument(src = {}) {
   const standardFontDataUrl = getFactoryUrlProp(src.standardFontDataUrl);
   const wasmUrl = getFactoryUrlProp(src.wasmUrl);
   const ignoreErrors = src.stopAtErrors !== true;
-  const maxImageSize =
-    Number.isInteger(src.maxImageSize) && src.maxImageSize > -1
-      ? src.maxImageSize
-      : -1;
   const isOffscreenCanvasSupported =
     typeof src.isOffscreenCanvasSupported === "boolean"
       ? src.isOffscreenCanvasSupported
@@ -294,8 +293,8 @@ function getDocument(src = {}) {
     (typeof PDFJSDev !== "undefined" && PDFJSDev.test("GENERIC") && isNodeJS
       ? NodeBinaryDataFactory
       : DOMBinaryDataFactory);
-  const enableHWA = src.enableHWA === true;
-  const enableWebGPU = src.enableWebGPU === true;
+  const enableHWA = src.enableHWA !== false;
+  const enableWebGPU = src.enableWebGPU !== false;
   if (enableWebGPU) {
     initGPU(); // Initialize without delaying document loading.
   }
@@ -314,10 +313,10 @@ function getDocument(src = {}) {
       ? src.useSystemFonts
       : !isNodeJS && !disableFontFace;
   const useWorkerFetch =
-    typeof src.useWorkerFetch === "boolean"
+    (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) ||
+    (typeof src.useWorkerFetch === "boolean"
       ? src.useWorkerFetch
-      : (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) ||
-        !!(
+      : !!(
           BinaryDataFactory === DOMBinaryDataFactory &&
           cMapUrl &&
           cMapPacked &&
@@ -326,7 +325,7 @@ function getDocument(src = {}) {
           isValidFetchUrl(cMapUrl, document.baseURI) &&
           isValidFetchUrl(standardFontDataUrl, document.baseURI) &&
           isValidFetchUrl(wasmUrl, document.baseURI)
-        );
+        ));
   const disableWorkerRendering =
     src.disableWorkerRendering === true ||
     !isOffscreenCanvasSupported ||
@@ -388,7 +387,6 @@ function getDocument(src = {}) {
     docBaseUrl,
     enableXfa,
     evaluatorOptions: {
-      maxImageSize,
       disableFontFace,
       ignoreErrors,
       isOffscreenCanvasSupported,
@@ -507,7 +505,7 @@ class PDFDocumentLoadingTask {
   /**
    * @private
    */
-  _capability = Promise.withResolvers();
+  _capability = createPromiseCapability();
 
   /**
    * Resolves once the load-time setup chain has settled, regardless of
@@ -515,7 +513,7 @@ class PDFDocumentLoadingTask {
    * or definitely never going to be.
    * @private
    */
-  _setupCapability = Promise.withResolvers();
+  _setupCapability = createPromiseCapability();
 
   /**
    * @private
@@ -575,11 +573,6 @@ class PDFDocumentLoadingTask {
    */
   async destroy() {
     this.destroyed = true;
-    // The setup chain rejects `_capability` with "Loading aborted" once the
-    // load-time chain unwinds (see `getDocument`). Claim that rejection
-    // here so it isn't reported as unhandled during the awaits below;
-    // callers awaiting `task.promise` still see it.
-    this._capability.promise.catch(() => {});
 
     try {
       // `_pendingDestroy` must be set synchronously, before any `await`,
@@ -630,7 +623,7 @@ class PDFDocumentLoadingTask {
  * main-thread memory usage, however it will take ownership of the TypedArrays.
  */
 class PDFDataRangeTransport {
-  #capability = Promise.withResolvers();
+  #capability = createPromiseCapability();
 
   #listener = null;
 
@@ -690,6 +683,25 @@ class PDFDataRangeTransport {
 
   abort() {}
 }
+
+/**
+ * @typedef {object} SaveDocumentParameters
+ * @property {function(Array<object>): Promise<Uint8Array | null>} [printToPDF]
+ *   Firefox-only callback receiving ordered `{ data }` entries. Returns a PDF
+ *   with one page per entry, or `null`. Place each appearance within
+ *   `[0, 0, data.width, data.height]` in points.
+ * @property {boolean | "non-forms"} [flatten] - Draw visible annotation
+ *   appearances into page content where possible. Keep links, file attachments
+ *   and media annotations interactive. With `true`, also flatten widgets
+ *   and remove widgets hidden for `intent`, except barcodes. Keep visible
+ *   widgets without drawable appearances. Remove AcroForm if this removes all
+ *   page widgets, unless SigFlags declares signatures. With `"non-forms"`, keep
+ *   widgets and AcroForm. Ignored for pure XFA documents. Defaults to `false`.
+ * @property {"display" | "print"} [intent] - Visibility to use when flattening
+ *   annotations. The default value is `"print"`. Ignored unless `flatten` is
+ *   enabled. Document scripts are not executed. Callers handle WillPrint
+ *   before saving and DidPrint afterward for scripted print changes.
+ */
 
 /**
  * Proxy to a `PDFDocument` in the worker thread.
@@ -999,17 +1011,13 @@ class PDFDocumentProxy {
   }
 
   /**
-   * @param {function(Array<object>): Promise<Uint8Array | null>} [printToPDF] -
-   *   Firefox-only platform appearance renderer. It receives ordered
-   *   `{ data }` entries and returns a PDF with one page per entry, or `null`.
-   *   Each page must place its appearance in
-   *   `[0, 0, data.width, data.height]`, with dimensions in points.
+   * @param {SaveDocumentParameters} [params] - Save parameters.
    * @returns {Promise<Uint8Array<ArrayBuffer>>} A promise that is
    *   resolved with a {Uint8Array<ArrayBuffer>} containing the
    *   full data of the saved document.
    */
-  saveDocument(printToPDF) {
-    return this._transport.saveDocument(printToPDF);
+  saveDocument(params) {
+    return this._transport.saveDocument(params);
   }
 
   /**
@@ -1557,7 +1565,7 @@ class PDFPageProxy {
     // If there's no displayReadyCapability yet, then the operatorList
     // was never requested before. Make the request and create the promise.
     if (!intentState.displayReadyCapability) {
-      intentState.displayReadyCapability = Promise.withResolvers();
+      intentState.displayReadyCapability = createPromiseCapability();
       intentState.operatorList = {
         fnArray: [],
         argsArray: [],
@@ -1728,7 +1736,7 @@ class PDFPageProxy {
     if (!intentState.opListReadCapability) {
       opListTask = Object.create(null);
       opListTask.operatorListChanged = operatorListChanged;
-      intentState.opListReadCapability = Promise.withResolvers();
+      intentState.opListReadCapability = createPromiseCapability();
       (intentState.renderTasks ||= new Set()).add(opListTask);
       intentState.operatorList = {
         fnArray: [],
@@ -2041,9 +2049,7 @@ class PDFPageProxy {
     }
     intentState.streamReader
       .cancel(new AbortException(reason.message))
-      .catch(() => {
-        // Avoid "Uncaught promise" messages in the console.
-      });
+      .catch(noopFn);
     intentState.streamReader = null;
 
     if (this._transport.destroyed) {
@@ -2086,7 +2092,7 @@ class PDFPageProxy {
  * @param {PDFWorkerParameters} params - The worker initialization parameters.
  */
 class PDFWorker {
-  #capability = Promise.withResolvers();
+  #capability = createPromiseCapability();
 
   #messageHandler = null;
 
@@ -2184,10 +2190,9 @@ class PDFWorker {
   #initializeFromPort(port) {
     this.#port = port;
     this.#messageHandler = new MessageHandler("main", "worker", port);
-    this.#messageHandler.on("ready", () => {
-      // Ignoring "ready" event -- MessageHandler should already be initialized
-      // and ready to accept messages.
-    });
+    // Ignoring "ready" event -- MessageHandler should already be initialized
+    // and ready to accept messages.
+    this.#messageHandler.on("ready", noopFn);
     this.#resolve();
   }
 
@@ -2363,7 +2368,7 @@ class PDFWorker {
  * @ignore
  */
 class WorkerTransport {
-  downloadInfoCapability = Promise.withResolvers();
+  downloadInfoCapability = createPromiseCapability();
 
   #fullReader = null;
 
@@ -2476,6 +2481,15 @@ class WorkerTransport {
     return shadow(this, "annotationStorage", new AnnotationStorage());
   }
 
+  #getFlattenIntent(intent) {
+    if (intent !== "display" && intent !== "print") {
+      warn(`Invalid flattening intent: ${intent}, using "print".`);
+    }
+    return intent === "display"
+      ? RenderingIntentFlag.DISPLAY
+      : RenderingIntentFlag.PRINT;
+  }
+
   getRenderingIntent(
     intent,
     annotationMode = AnnotationMode.ENABLE,
@@ -2553,7 +2567,7 @@ class WorkerTransport {
     }
 
     this.destroyed = true;
-    this.destroyCapability = Promise.withResolvers();
+    this.destroyCapability = createPromiseCapability();
 
     this.#passwordCapability?.reject(
       new Error("Worker was destroyed during onPassword callback")
@@ -2723,7 +2737,7 @@ class WorkerTransport {
     });
 
     messageHandler.on("PasswordRequest", ex => {
-      this.#passwordCapability = Promise.withResolvers();
+      this.#passwordCapability = createPromiseCapability();
 
       try {
         if (!loadingTask.onPassword) {
@@ -2770,16 +2784,13 @@ class WorkerTransport {
     });
 
     // TODO: Connect the core and renderer workers directly.
-    this.rendererWorker?.promise.then(
-      () => {
-        this.rendererWorker?.messageHandler?.on("FontFallback", data =>
-          this.destroyed
-            ? null
-            : messageHandler.sendWithPromise("FontFallback", data)
-        );
-      },
-      () => {} // Rendering handles startup failure.
-    );
+    this.rendererWorker?.promise.then(() => {
+      this.rendererWorker?.messageHandler?.on("FontFallback", data =>
+        this.destroyed
+          ? null
+          : messageHandler.sendWithPromise("FontFallback", data)
+      );
+    }, noopFn); // Rendering handles startup failure.
 
     messageHandler.on("commonobj", ([id, type, exportedData]) => {
       if (this.destroyed) {
@@ -2863,8 +2874,8 @@ class WorkerTransport {
     return this.messageHandler.sendWithPromise("GetData", null);
   }
 
-  saveDocument(printToPDF = null) {
-    if (this.annotationStorage.size <= 0) {
+  saveDocument({ printToPDF = null, flatten = false, intent = "print" } = {}) {
+    if (this.annotationStorage.size <= 0 && !flatten) {
       warn(
         "saveDocument called while `annotationStorage` is empty, " +
           "please use the getData-method instead."
@@ -2887,6 +2898,8 @@ class WorkerTransport {
           annotationStorage: map,
           supportsPrintToPDF: this.#printToPDF !== null,
           filename: this.#fullReader?.filename ?? null,
+          flatten,
+          intent: this.#getFlattenIntent(intent),
         },
         transfer
       )
@@ -3319,6 +3332,8 @@ class InternalRenderTask {
 
   #waitForGPU = null;
 
+  capability = createPromiseCapability();
+
   static #canvasInUse = new WeakSet();
 
   constructor({
@@ -3358,7 +3373,6 @@ class InternalRenderTask {
     this._useRequestAnimationFrame =
       useRequestAnimationFrame === true && typeof window !== "undefined";
     this.cancelled = false;
-    this.capability = Promise.withResolvers();
     this.task = new RenderTask(this);
     // caching this-bound methods
     this._cancelBound = this.cancel.bind(this);
@@ -3384,10 +3398,9 @@ class InternalRenderTask {
   }
 
   get completed() {
-    return this.capability.promise.catch(() => {
-      // Ignoring errors, since we only want to know when rendering is
-      // no longer pending.
-    });
+    // Ignoring errors, since we only want to know when rendering is
+    // no longer pending.
+    return this.capability.promise.catch(noopFn);
   }
 
   get isWorkerRendering() {

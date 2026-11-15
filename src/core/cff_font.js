@@ -20,6 +20,8 @@ import { warn } from "../shared/util.js";
 class CFFFont {
   #replacedGlyphId = -1;
 
+  isCompiled = false;
+
   constructor(file, properties) {
     this.properties = properties;
 
@@ -37,6 +39,7 @@ class CFFFont {
     this.seacs = this.cff.seacs;
     try {
       this.data = compiler.compile();
+      this.isCompiled = true;
     } catch (ex) {
       warn(`Failed to compile font "${properties.loadedName}": "${ex}".`);
       // There may have just been an issue with the compiler, set the data
@@ -102,8 +105,22 @@ class CFFFont {
       return charCodeToGlyphId;
     }
 
-    const encoding = cff.encoding ? cff.encoding.encoding : null;
-    return type1FontGlyphMapping(properties, encoding, charsets);
+    const mapping = type1FontGlyphMapping(
+      properties,
+      cff.encoding?.encoding,
+      charsets
+    );
+    // For duplicate .notdef names, use the last glyph as the fallback,
+    // matching Ghostscript.
+    const notdefId = charsets.lastIndexOf(".notdef");
+    if (notdefId > 0) {
+      for (const [charCode, glyphId] of mapping) {
+        if (glyphId === 0) {
+          mapping.set(charCode, notdefId);
+        }
+      }
+    }
+    return mapping;
   }
 
   hasGlyphId(id) {

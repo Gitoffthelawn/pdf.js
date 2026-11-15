@@ -16,11 +16,13 @@
 import {
   AnnotationEditorPrefix,
   assert,
+  createPromiseCapability,
   FormatError,
   info,
   InvalidPDFException,
   isArrayEqual,
   makeArr,
+  noopFn,
   PageActionEventType,
   RenderingIntentFlag,
   shadow,
@@ -72,6 +74,7 @@ import { Linearization } from "./parser.js";
 import { LocalColorSpaceCache } from "./image_utils.js";
 import { ObjectLoader } from "./object_loader.js";
 import { OperatorList } from "./operator_list.js";
+import { PageAnnotationFlattener } from "./flattener.js";
 import { PartialEvaluator } from "./evaluator.js";
 import { PDFImage } from "./image.js";
 import { StreamsSequenceStream } from "./decode_stream.js";
@@ -445,6 +448,15 @@ class Page {
     return Promise.all(promises);
   }
 
+  async flattenAnnotations(handler, task, options) {
+    return new PageAnnotationFlattener({
+      ...options,
+      page: this,
+      getResources: streamDict =>
+        this.#getMergedResources(streamDict, RESOURCES_KEYS_OPERATOR_LIST),
+    }).flatten(handler, task);
+  }
+
   async loadResources(keys) {
     // TODO: add async `#getInheritableProperty` and remove this.
     await (this.#resourcesPromise ??= this.pdfManager.ensure(
@@ -740,7 +752,7 @@ class Page {
    */
   _parseStructTree(structTreeRoot) {
     const tree = new StructTreePage(structTreeRoot, this.pageDict);
-    tree.parse(this.ref);
+    tree.parse(this.ref, this.resources);
     return tree;
   }
 
@@ -1502,15 +1514,13 @@ class PDFDocument {
 
   loadXfaResources(handler, task) {
     return Promise.all([
-      this.#loadXfaFonts(handler, task).catch(() => {
-        // Ignore errors, to allow the document to load.
-      }),
+      this.#loadXfaFonts(handler, task).catch(noopFn), // Ignore errors, to allow the document to load.
       this.#loadXfaImages(),
     ]);
   }
 
   serializeXfaData(annotationStorage) {
-    return this.xfaFactory
+    return this.xfaFactory && annotationStorage
       ? this.xfaFactory.serializeData(annotationStorage)
       : null;
   }
@@ -1815,17 +1825,14 @@ class PDFDocument {
       }
 
       for (const [pageIndex, [pageDict, ref]] of pagesTree) {
-        let promise;
+        const capability = createPromiseCapability();
+        this.#pagePromises.set(pageIndex, capability.promise);
+
         if (pageDict instanceof Error) {
-          promise = Promise.reject(pageDict);
-
-          // Prevent "uncaught exception: Object"-messages in the console.
-          promise.catch(() => {});
+          capability.reject(pageDict);
         } else {
-          promise = Promise.resolve(this.#createPage(pageIndex, pageDict, ref));
+          capability.resolve(this.#createPage(pageIndex, pageDict, ref));
         }
-
-        this.#pagePromises.set(pageIndex, promise);
       }
       catalog.setActualNumPages(pagesTree.size);
     }

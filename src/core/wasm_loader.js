@@ -13,8 +13,15 @@
  * limitations under the License.
  */
 
-import { isNodeJS, warn } from "../shared/util.js";
-import { fetchBinaryData } from "./core_utils.js";
+import { BrotliStream } from "./brotli_stream.js";
+import { Stream } from "./stream.js";
+import { warn } from "../shared/util.js";
+
+// Attempt native decoding first, and fallback to the JS decoder.
+async function decodeBrotli(data) {
+  const stream = new BrotliStream(new Stream(data), data.length);
+  return (await stream.asyncGetBytes()) ?? stream.getBytes();
+}
 
 class WasmLoader {
   static #modules = new Map();
@@ -28,13 +35,43 @@ class WasmLoader {
    */
   static async fetch(context, kind, filename) {
     const { handler, options } = context;
-    if (options.useWorkerFetch) {
-      return fetchBinaryData(`${options[kind]}${filename}`);
+    if (
+      (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) &&
+      !options.useWorkerFetch
+    ) {
+      return handler.sendWithPromise("FetchBinaryData", { kind, filename });
     }
-    if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
-      throw new Error("Only worker-thread fetching supported.");
+    const response = await this.#workerFetch(options[kind], filename);
+    return response.bytes();
+  }
+
+  static async #workerFetch(baseUrl, filename) {
+    const url = `${baseUrl}${filename}`,
+      response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch file "${url}" with "${response.statusText}".`
+      );
     }
-    return handler.sendWithPromise("FetchBinaryData", { kind, filename });
+    return response;
+  }
+
+  static async #fetchAndCompile(context, filename) {
+    const { options } = context;
+    if (
+      (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) &&
+      !options.useWorkerFetch
+    ) {
+      return WebAssembly.compile(
+        await this.fetch(context, "wasmUrl", filename)
+      );
+    }
+    const { body } = await this.#workerFetch(options.wasmUrl, filename);
+    // Streaming compilation requires the exact MIME type, without parameters
+    // (e.g. Firefox adds a charset to resource:// responses).
+    return WebAssembly.compileStreaming(
+      new Response(body, { headers: { "Content-Type": "application/wasm" } })
+    );
   }
 
   static #compile(context, filename) {
@@ -43,32 +80,36 @@ class WasmLoader {
       // Retry with this context if the shared attempt fails.
       return cached.catch(() => this.#compile(context, filename));
     }
-    const promise = this.fetch(context, "wasmUrl", filename)
-      .then(bytes => WebAssembly.compile(bytes))
-      .catch(ex => {
-        // Don't cache failures.
-        this.#modules.delete(filename);
-        throw ex;
-      });
+    const promise = this.#fetchAndCompile(context, filename).catch(ex => {
+      // Don't cache failures.
+      this.#modules.delete(filename);
+      throw ex;
+    });
     // Share compilation between concurrent callers.
     this.#modules.set(filename, promise);
     return promise;
   }
 
-  static #importFallback(wasmUrl, filename) {
-    if (typeof PDFJSDev === "undefined") {
-      // eslint-disable-next-line no-unsanitized/method
-      return import(`../${wasmUrl}${filename}`);
+  static async #importFallback(context, wasmUrl, filename) {
+    let source;
+    if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
+      const { body } = await this.#workerFetch(wasmUrl, `${filename}.br`);
+      source = body.pipeThrough(new DecompressionStream("brotli"));
+    } else {
+      const data = await this.fetch(context, "wasmUrl", `${filename}.br`);
+      source = await decodeBrotli(data);
     }
-    if (
-      PDFJSDev.test("GENERIC") &&
-      isNodeJS &&
-      !/^[a-z][a-z0-9\-+.]+:/i.test(wasmUrl)
-    ) {
-      // eslint-disable-next-line no-undef
-      wasmUrl = process.getBuiltinModule("url").pathToFileURL(wasmUrl).href;
+    const blob = await new Response(source, {
+      headers: { "Content-Type": "text/javascript" },
+    }).blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      return typeof PDFJSDev === "undefined"
+        ? await import(url) // eslint-disable-line no-unsanitized/method
+        : await __raw_import__(url);
+    } finally {
+      URL.revokeObjectURL(url);
     }
-    return __raw_import__(`${wasmUrl}${filename}`);
   }
 
   /**
@@ -93,6 +134,7 @@ class WasmLoader {
     if (wasmUrl) {
       try {
         const { default: instantiate } = await this.#importFallback(
+          context,
           wasmUrl,
           noWasmFilename
         );
@@ -106,4 +148,4 @@ class WasmLoader {
   }
 }
 
-export { WasmLoader };
+export { decodeBrotli, WasmLoader };

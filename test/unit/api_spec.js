@@ -33,6 +33,7 @@ import {
   UnknownErrorException,
 } from "../../src/shared/util.js";
 import {
+  assemblePdf,
   buildGetDocumentParams,
   CMAP_URL,
   DefaultBinaryDataFactory,
@@ -110,25 +111,6 @@ describe("api", function () {
       }
     }
     return count;
-  }
-
-  function assemblePdf(objects, trailerEntries = "") {
-    let pdf = "%PDF-1.7\n";
-    const offsets = [];
-    for (const obj of objects) {
-      offsets.push(pdf.length);
-      pdf += obj;
-    }
-    const xrefOffset = pdf.length;
-    pdf += `xref\n0 ${objects.length + 1}\n`;
-    pdf += "0000000000 65535 f \n";
-    for (const offset of offsets) {
-      pdf += `${offset.toString().padStart(10, "0")} 00000 n \n`;
-    }
-    pdf +=
-      `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R ${trailerEntries}>>\n` +
-      `startxref\n${xrefOffset}\n%%EOF\n`;
-    return stringToBytes(pdf);
   }
 
   function buildSharedImageResourcePdf() {
@@ -3466,6 +3448,20 @@ describe("api", function () {
       await loadingTask.destroy();
     });
 
+    it("write a value in an annotation, save the pdf and check that no font is sent to the main thread", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("evaljs.pdf"));
+      const pdfDoc = await loadingTask.promise;
+      pdfDoc.annotationStorage.setValue("55R", { value: "Hello World" });
+
+      const data = await pdfDoc.saveDocument();
+      expect(data).not.toBeNull();
+
+      const page = await pdfDoc.getPage(1);
+      expect([...page.commonObjs]).toEqual([]);
+
+      await loadingTask.destroy();
+    });
+
     it("embeds an externally generated FreeText appearance", async function () {
       let loadingTask = getDocument(buildGetDocumentParams("empty.pdf"));
       let pdfDoc = await loadingTask.promise;
@@ -3482,9 +3478,11 @@ describe("api", function () {
       });
 
       let generatedEntries;
-      const data = await pdfDoc.saveDocument(entries => {
-        generatedEntries = entries;
-        return buildGeneratedAppearancePdf();
+      const data = await pdfDoc.saveDocument({
+        printToPDF: entries => {
+          generatedEntries = entries;
+          return buildGeneratedAppearancePdf();
+        },
       });
       expect(generatedEntries).toEqual([
         {
@@ -3554,7 +3552,7 @@ describe("api", function () {
         pageIndex: 0,
       });
 
-      const data = await pdfDoc.saveDocument(() => generated);
+      const data = await pdfDoc.saveDocument({ printToPDF: () => generated });
       const savedString = bytesToString(data);
       expect(savedString).toContain("/Filter [/FlateDecode /ASCIIHexDecode]");
       await loadingTask.destroy();
@@ -3585,12 +3583,14 @@ describe("api", function () {
       }
 
       let generatedEntries;
-      const data = await pdfDoc.saveDocument(entries => {
-        generatedEntries = entries;
-        return buildGeneratedAppearancePdf([
-          "BT /F1 10 Tf (App0) Tj ET",
-          "BT /F1 10 Tf (App1) Tj ET",
-        ]);
+      const data = await pdfDoc.saveDocument({
+        printToPDF: entries => {
+          generatedEntries = entries;
+          return buildGeneratedAppearancePdf([
+            "BT /F1 10 Tf (App0) Tj ET",
+            "BT /F1 10 Tf (App1) Tj ET",
+          ]);
+        },
       });
       expect(generatedEntries.map(entry => entry.data.text)).toEqual([
         "Hello n°0",
@@ -5227,6 +5227,224 @@ page 1 / 3`);
       await loadingTask.destroy();
     });
 
+    it("gets text content, with no spaces between letters of words (issue 18768)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_1.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+      const text = mergeText(items);
+
+      expect(text.includes("Robert Thorogood")).toEqual(true);
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, with no spaces between letters of words (issue 18768, second example)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_2.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+      const text = mergeText(items);
+
+      expect(text.includes("THamesjoen murhat")).toEqual(true);
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without spurious spaces in letter-spaced text (issue 16752)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue16752_reduced.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+      const text = mergeText(items);
+
+      expect(text).toEqual("REASONS AND");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without spurious spaces after an initial narrow gap", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_initial_narrow_gap.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("ABCD");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without leaking letter spacing across text state changes", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_stateful_spacing.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual(`FOTBOLL.
+ABCD E`);
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without leaking letter spacing across text matrix changes", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_text_matrix_spacing.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("ABCD E");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without spurious spaces in a Type3 font (issue 18768)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_type3.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+      const text = mergeText(items);
+
+      expect(text).toEqual("AB CD");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without dropping Type3 word spaces before wide glyphs", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_type3_wide_glyph.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("A B C");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, preserving various word spaces", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_word_spaces.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+
+      for (const [pageNumber, context, expected] of [
+        [1, "explicit spaces with horizontal scaling", "A B C"],
+        [2, "explicit spaces with negative word spacing", "A B C"],
+        [3, "an inferred space following an explicit space", "A B C"],
+        [4, "an inferred space preceding an explicit space", "A B C"],
+        [5, "a Type3 word space before a wide glyph", "A B C"],
+        [6, "a Type3 word space after a wide glyph", "C B A"],
+        [7, "Type3 tracking at a negative font size", "ABC"],
+      ]) {
+        const pdfPage = await pdfDoc.getPage(pageNumber);
+        const { items } = await pdfPage.getTextContent({
+          disableNormalization: true,
+        });
+
+        expect(mergeText(items)).withContext(context).toEqual(expected);
+
+        const [annotation] = await pdfPage.getAnnotations();
+        expect(annotation.overlaidText).withContext(context).toEqual(expected);
+      }
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without splitting a word in a narrow-space font (issue 18768)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_narrow_space_font.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("UTR 50");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without dropping word spaces in a Type3 font (issue 19954)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue19954_reduced.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("AB C DE");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without dropping word spaces in uniformly spaced text (issue 1936)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue1936_reduced.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent({
+        disableNormalization: true,
+      });
+
+      expect(mergeText(items)).toEqual("AAA BBB CCC");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without splitting a line into extra chunks at its word spaces (issue 18768)", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("chrome-text-selection-markedContent.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent();
+      const strings = items.map(item => item.str);
+
+      expect(strings).toContain(
+        "strengthen in the coming quarters as the railway projects under"
+      );
+      expect(strings).toContain(
+        "development enter the construction phase (estimated at around"
+      );
+
+      await loadingTask.destroy();
+    });
+
     it("gets text content, with merged spaces (issue 10900)", async function () {
       const loadingTask = getDocument(buildGetDocumentParams("issue10900.pdf"));
       const pdfDoc = await loadingTask.promise;
@@ -5624,6 +5842,40 @@ have written that much by now. So, here’s to squashing bugs.`);
       });
       const text = mergeText(items);
       expect(text).toEqual("hiddenVisible text");
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content with RTL ligatures (issue 16880)", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("issue16880.pdf"));
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      for (const disableNormalization of [false, true]) {
+        const { items } = await pdfPage.getTextContent({
+          disableNormalization,
+        });
+        expect(mergeText(items)).toEqual("سلام کلاس لاله");
+      }
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content with mirrored RTL text (issue 16754)", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("issue16754.pdf"));
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items } = await pdfPage.getTextContent();
+      // The same Hebrew character sequence uses normal and mirrored text
+      // matrices; the mirrored run ends with an LRM (U+200E).
+      expect(items.map(({ str, dir }) => ({ str, dir }))).toEqual([
+        { str: "רחאב", dir: "rtl" },
+        { str: "באחר", dir: "rtl" },
+      ]);
+      const { transform, width } = items[1];
+      [20, 0, 0, 20, 145.52, 100].forEach((value, i) => {
+        expect(transform[i]).toBeCloseTo(value, 2);
+      });
+      expect(width).toBeCloseTo(54.48, 2);
 
       await loadingTask.destroy();
     });
@@ -6837,7 +7089,7 @@ have written that much by now. So, here’s to squashing bugs.`);
         // Reuse the context created during rendering.
         const attributes = canvas.getContext("2d").getContextAttributes();
         expect(attributes.alpha).toBeFalse();
-        expect(attributes.willReadFrequently).toBeTrue();
+        expect(attributes.willReadFrequently).toBeFalse();
 
         await loadingTask.destroy();
       }
@@ -8519,6 +8771,19 @@ a dynamic compiler for JavaScript based on our`);
 ular since they are expressive, accessible to non-experts, and make
 deployment as easy as distributing a source ﬁle. They are used for
 small scripts as well as for`);
+
+      await loadingTask.destroy();
+    });
+
+    it("should avoid spurious spaces in overlaid text", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("issue18768_stateful_spacing.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      const page = await pdfDoc.getPage(1);
+      const [annot] = await page.getAnnotations();
+
+      expect(annot.overlaidText).toEqual("FOTBOLL.");
 
       await loadingTask.destroy();
     });

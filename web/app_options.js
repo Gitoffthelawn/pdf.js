@@ -336,6 +336,18 @@ const defaultOptions = new Map([
         OptionKind.VIEWER + OptionKind.PREFERENCE + OptionKind.EVENT_DISPATCH,
     },
   ],
+  ...(typeof PDFJSDev === "undefined" || PDFJSDev.test("GECKOVIEW")
+    ? [
+        [
+          "enableAndroidEditing",
+          {
+            /** @type {boolean} */
+            value: false,
+            kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
+          },
+        ],
+      ]
+    : []),
   [
     "enableAutoLinking",
     {
@@ -387,14 +399,6 @@ const defaultOptions = new Map([
       // We'll probably want to make some experiments before enabling this
       // in Firefox release, but it has to be temporary.
       // TODO: remove it when unnecessary.
-      /** @type {boolean} */
-      value: typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING"),
-      kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
-    },
-  ],
-  [
-    "enableMerge",
-    {
       /** @type {boolean} */
       value: typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING"),
       kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
@@ -491,7 +495,7 @@ const defaultOptions = new Map([
     "enableSplitMerge",
     {
       /** @type {boolean} */
-      value: typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING"),
+      value: true,
       kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
     },
   ],
@@ -861,14 +865,6 @@ const defaultOptions = new Map([
     {
       /** @type {boolean} */
       value: true,
-      kind: OptionKind.API,
-    },
-  ],
-  [
-    "maxImageSize",
-    {
-      /** @type {number} */
-      value: -1,
       kind: OptionKind.API,
     },
   ],
