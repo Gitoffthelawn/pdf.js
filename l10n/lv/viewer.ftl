@@ -252,7 +252,7 @@ pdfjs-find-not-found = Vārdkopa nav atrasta
 
 pdfjs-page-scale-width = Lapas platumā
 pdfjs-page-scale-fit = Ietilpinot lapu
-pdfjs-page-scale-auto = Automātiskais izmērs
+pdfjs-page-scale-auto = Automātiska tālummaiņa
 pdfjs-page-scale-actual = Patiesais izmērs
 # Variables:
 #   $scale (Number) - percent value for page scale
@@ -407,7 +407,7 @@ pdfjs-editor-comments-sidebar-close-button =
 pdfjs-editor-comments-sidebar-close-button-label = Aizvērt sānu joslu
 # Instructional copy to add a comment by selecting text or an annotations.
 pdfjs-editor-comments-sidebar-no-comments1 = Redzat kaut ko ievērības cienīgu? Iezīmējiet to un atstājiet komentāru.
-pdfjs-editor-comments-sidebar-no-comments-link = Uzziniet vairāk
+pdfjs-editor-comments-sidebar-no-comments-link = Uzzināt vairāk
 
 ## Alt-text dialog
 
@@ -598,9 +598,9 @@ pdfjs-editor-add-signature-image-browse-link =
 
 ## Controls
 
-pdfjs-editor-add-signature-description-label = Apraksts (alternatīvais teksts)
+pdfjs-editor-add-signature-description-label = Apraksts (paskaidrojošais teksts)
 pdfjs-editor-add-signature-description-input =
-    .title = Apraksts (alternatīvais teksts)
+    .title = Apraksts (paskaidrojošais teksts)
 pdfjs-editor-add-signature-description-default-when-drawing = Paraksts
 pdfjs-editor-add-signature-clear-button-label = Skaidrs paraksts
 pdfjs-editor-add-signature-clear-button =
@@ -655,7 +655,7 @@ pdfjs-editor-add-comment-button =
 ## The thumbnails view is used to edit the pdf: remove/insert pages, ...
 
 pdfjs-toggle-views-manager-notification-button =
-    .title = Pārslēgt sānu joslu (dokumentā ir sīktēli/saturs/pielikumi/slāņi)
+    .title = Pārslēgt sānjoslu (dokumentā ir sīktēli/saturs/pielikumi/slāņi)
 pdfjs-toggle-views-manager-button1-label = Pārvaldīt lapas
 pdfjs-views-manager-sidebar =
     .aria-label = Sānu josla
@@ -792,9 +792,9 @@ pdfjs-digital-signature-properties-banner-revoked =
 ## untrusted/expired/revoked, but that's surfaced on the cert row
 ## below), or it failed, or its sub-format isn't supported.
 
-pdfjs-digital-signature-properties-status-verified = Statuss: Paraksts verificēts
+pdfjs-digital-signature-properties-status-verified = Stāvoklis: paraksts apliecināts
 pdfjs-digital-signature-properties-status-invalid = Statuss: Paraksts nederīgs
-pdfjs-digital-signature-properties-status-unknown = Statuss: Nevar verificēt (neatbalstīts)
+pdfjs-digital-signature-properties-status-unknown = Stāvoklis: nevar apliecināt (neatbalstīts)
 
 ## Per-signature certificate row. The variants with an issuer / date in
 ## parentheses embed fully-localized context — no English fall-through.

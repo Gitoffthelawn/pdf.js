@@ -59,13 +59,13 @@ function getColorConversionBatchSize(count, numComps) {
 
 // Input count follows the shading type; output count matches the color space
 // (ISO 32000-1:2008, 8.7.4.5).
-function parseShadingFunction(
+async function parseShadingFunction(
   fnObj,
   pdfFunctionFactory,
   numInputs,
   numOutputs
 ) {
-  const fn = pdfFunctionFactory.create(fnObj, /* parseArray = */ true);
+  const fn = await pdfFunctionFactory.create(fnObj, /* parseArray = */ true);
   if (fn.numInputs !== numInputs || fn.numOutputs !== numOutputs) {
     throw new FormatError(
       `Invalid shading function: expected ${numInputs}-in ${numOutputs}-out, ` +
@@ -80,7 +80,7 @@ class Pattern {
     unreachable("Cannot initialize Pattern.");
   }
 
-  static parseShading(
+  static async parseShading(
     shading,
     xref,
     res,
@@ -92,41 +92,45 @@ class Pattern {
     const type = dict.get("ShadingType");
 
     try {
-      switch (type) {
-        case ShadingType.FUNCTION_BASED:
-          return new FunctionBasedShading(
-            dict,
-            xref,
-            res,
-            pdfFunctionFactory,
-            globalColorSpaceCache,
-            localColorSpaceCache
-          );
-        case ShadingType.AXIAL:
-        case ShadingType.RADIAL:
-          return new RadialAxialShading(
-            dict,
-            xref,
-            res,
-            pdfFunctionFactory,
-            globalColorSpaceCache,
-            localColorSpaceCache
-          );
-        case ShadingType.FREE_FORM_MESH:
-        case ShadingType.LATTICE_FORM_MESH:
-        case ShadingType.COONS_PATCH_MESH:
-        case ShadingType.TENSOR_PATCH_MESH:
-          return new MeshShading(
-            shading,
-            xref,
-            res,
-            pdfFunctionFactory,
-            globalColorSpaceCache,
-            localColorSpaceCache
-          );
-        default:
-          throw new FormatError("Unsupported ShadingType: " + type);
+      if (
+        !Number.isInteger(type) ||
+        type < ShadingType.FUNCTION_BASED ||
+        type > ShadingType.TENSOR_PATCH_MESH
+      ) {
+        throw new FormatError("Unsupported ShadingType: " + type);
       }
+      const isMesh = type >= ShadingType.FREE_FORM_MESH;
+      if (isMesh && !(shading instanceof BaseStream)) {
+        throw new FormatError("Mesh data is not a stream");
+      }
+      const cs = await ColorSpaceUtils.parse({
+        cs: dict.getRaw("CS") || dict.getRaw("ColorSpace"),
+        xref,
+        resources: res,
+        pdfFunctionFactory,
+        globalColorSpaceCache,
+        localColorSpaceCache,
+      });
+      const fnObj = dict.getRaw("Function");
+      const isFunctionBased = type === ShadingType.FUNCTION_BASED;
+      if (isFunctionBased && !fnObj) {
+        throw new FormatError("FunctionBasedShading: missing /Function");
+      }
+      const fn =
+        !isMesh || fnObj
+          ? await parseShadingFunction(
+              fnObj,
+              pdfFunctionFactory,
+              isFunctionBased ? 2 : 1,
+              cs.numComps
+            )
+          : null;
+      if (isFunctionBased) {
+        return new FunctionBasedShading(dict, cs, fn);
+      }
+      return !isMesh
+        ? new RadialAxialShading(dict, cs, fn)
+        : new MeshShading(shading, cs, fn);
     } catch (ex) {
       if (ex instanceof MissingDataException) {
         throw ex;
@@ -159,14 +163,7 @@ class BaseShading {
 // Radial and axial shading have very similar implementations
 // If needed, the implementations can be broken into two classes.
 class RadialAxialShading extends BaseShading {
-  constructor(
-    dict,
-    xref,
-    resources,
-    pdfFunctionFactory,
-    globalColorSpaceCache,
-    localColorSpaceCache
-  ) {
+  constructor(dict, cs, fn) {
     super();
     this.shadingType = dict.get("ShadingType");
     let coordsLen = 0;
@@ -179,14 +176,6 @@ class RadialAxialShading extends BaseShading {
     if (!isNumberArray(this.coordsArr, coordsLen)) {
       throw new FormatError("RadialAxialShading: Invalid /Coords array.");
     }
-    const cs = ColorSpaceUtils.parse({
-      cs: dict.getRaw("CS") || dict.getRaw("ColorSpace"),
-      xref,
-      resources,
-      pdfFunctionFactory,
-      globalColorSpaceCache,
-      localColorSpaceCache,
-    });
     this.bbox = lookupNormalRect(dict.getArray("BBox"), null);
 
     const domainArr = dict.getArray("Domain");
@@ -196,9 +185,6 @@ class RadialAxialShading extends BaseShading {
     const [extendStart, extendEnd] = isBooleanArray(extendArr, 2)
       ? extendArr
       : [false, false];
-
-    const fnObj = dict.getRaw("Function");
-    const fn = parseShadingFunction(fnObj, pdfFunctionFactory, 1, cs.numComps);
 
     // Use lcm(1,2,3,4,5,6,7,8,10) = 840 (including 9 increases this to 2520)
     // to catch evenly spaced stops. oeis.org/A003418
@@ -446,64 +432,49 @@ class FunctionBasedShading extends BaseShading {
   // Maximum grid steps per axis to avoid huge meshes.
   static MAX_STEP_COUNT = 512;
 
-  constructor(
-    dict,
-    xref,
-    resources,
-    pdfFunctionFactory,
-    globalColorSpaceCache,
-    localColorSpaceCache
-  ) {
+  constructor(dict, cs, fn) {
     super();
     this.bbox = lookupNormalRect(dict.getArray("BBox"), null);
 
-    const cs = ColorSpaceUtils.parse({
-      cs: dict.getRaw("CS") || dict.getRaw("ColorSpace"),
-      xref,
-      resources,
-      pdfFunctionFactory,
-      globalColorSpaceCache,
-      localColorSpaceCache,
-    });
     this.background = dict.has("Background")
       ? cs.getRgb(dict.get("Background"), 0)
       : null;
 
-    const fnObj = dict.getRaw("Function");
-    if (!fnObj) {
-      throw new FormatError("FunctionBasedShading: missing /Function");
-    }
-    const fn = parseShadingFunction(fnObj, pdfFunctionFactory, 2, cs.numComps);
-
     // Domain [x0, x1, y0, y1]; defaults to [0, 1, 0, 1].
-    const [x0, x1, y0, y1] = lookupRect(dict.getArray("Domain"), [0, 1, 0, 1]);
+    this.domain = lookupRect(dict.getArray("Domain"), [0, 1, 0, 1]);
 
     // Matrix maps shading (domain) space to user space; defaults to identity.
-    const matrix = lookupMatrix(dict.getArray("Matrix"), IDENTITY_MATRIX);
+    this.matrix = lookupMatrix(dict.getArray("Matrix"), IDENTITY_MATRIX);
 
     // Transform the four domain corners to find the user-space bounding box.
+    const [x0, x1, y0, y1] = this.domain;
     this.bounds = BBOX_INIT.slice();
-    Util.axialAlignedBoundingBox([x0, y0, x1, y1], matrix, this.bounds);
+    Util.axialAlignedBoundingBox([x0, y0, x1, y1], this.matrix, this.bounds);
+    this.cs = cs;
+    this.fn = fn;
+  }
 
-    const bboxW = this.bounds[2] - this.bounds[0];
-    const bboxH = this.bounds[3] - this.bounds[1];
+  getSamplingGrid(transform) {
+    const [x0, x1, y0, y1] = this.domain;
+    const [a, b, c, d] = Util.transform(transform, this.matrix);
+    // Sample at roughly one step per page unit along each domain axis, capped
+    // for performance. The mesh vertices themselves stay in user space.
+    const steps = (span, scale) =>
+      MathClamp(
+        Math.ceil(Math.abs(span) * scale),
+        1,
+        FunctionBasedShading.MAX_STEP_COUNT
+      );
+    return [steps(x1 - x0, Math.hypot(a, b)), steps(y1 - y0, Math.hypot(c, d))];
+  }
 
-    // 1 step per user-space unit, capped for performance.
-    const stepsX = MathClamp(
-      Math.ceil(bboxW),
-      1,
-      FunctionBasedShading.MAX_STEP_COUNT
-    );
-    const stepsY = MathClamp(
-      Math.ceil(bboxH),
-      1,
-      FunctionBasedShading.MAX_STEP_COUNT
-    );
-
+  getIR([stepsX, stepsY]) {
+    const { cs, fn, matrix } = this;
+    const [x0, x1, y0, y1] = this.domain;
     const verticesPerRow = stepsX + 1;
     const totalVertices = (stepsY + 1) * verticesPerRow;
-    const coords = (this.coords = new Float32Array(totalVertices * 2));
-    const colors = (this.colors = new Uint8ClampedArray(totalVertices * 4));
+    const coords = new Float32Array(totalVertices * 2);
+    const colors = new Uint8ClampedArray(totalVertices * 4);
 
     const { numComps } = cs;
     const xyBuf = new Float32Array(2);
@@ -515,7 +486,6 @@ class FunctionBasedShading extends BaseShading {
     const halfStepX = rangeX / 2;
     const halfStepY = rangeY / 2;
     let coordOffset = 0;
-    let compOffset = 0;
     let batchCount = 0;
     let colorOffset = 0;
     for (let row = 0; row <= stepsY; row++) {
@@ -526,8 +496,7 @@ class FunctionBasedShading extends BaseShading {
       for (let col = 0; col <= stepsX; col++) {
         const xDomain = x0 + rangeX * col;
         xyBuf[0] = col === stepsX ? xDomain - halfStepX : xDomain;
-        fn(xyBuf, 0, comps, compOffset);
-        compOffset += numComps;
+        fn(xyBuf, 0, comps, batchCount * numComps);
         batchCount++;
 
         coords[coordOffset] = xDomain;
@@ -535,7 +504,7 @@ class FunctionBasedShading extends BaseShading {
         Util.applyTransform(coords, matrix, coordOffset);
         coordOffset += 2;
 
-        if (batchCount === batchSize) {
+        if (batchCount === batchSize || coordOffset === coords.length) {
           cs.getRgbItems(
             comps,
             batchCount,
@@ -544,34 +513,25 @@ class FunctionBasedShading extends BaseShading {
             /* alpha01 = */ 1
           );
           colorOffset += batchCount * 4;
-          compOffset = batchCount = 0;
+          batchCount = 0;
         }
       }
     }
-    if (batchCount > 0) {
-      cs.getRgbItems(comps, batchCount, colors, colorOffset, /* alpha01 = */ 1);
-    }
-    // Alpha stays zero.
-
-    const ps = new Uint32Array(totalVertices);
+    const indices = new Uint32Array(totalVertices);
     for (let i = 0; i < totalVertices; i++) {
-      ps[i] = i;
+      indices[i] = i;
     }
-    this.figures = [
-      {
-        type: MeshFigureType.LATTICE,
-        coords: ps,
-        colors: new Uint32Array(ps),
-        verticesPerRow,
-      },
-    ];
-  }
-
-  getIR() {
     const { posData, colData, vertexCount } = buildMeshVertexData(
-      this.coords,
-      this.colors,
-      this.figures
+      coords,
+      colors,
+      [
+        {
+          type: MeshFigureType.LATTICE,
+          coords: indices,
+          colors: indices,
+          verticesPerRow,
+        },
+      ]
     );
     return [
       "Mesh",
@@ -723,46 +683,40 @@ class MeshShading extends BaseShading {
   // Count of triangles per entire mesh bounds.
   static TRIANGLE_DENSITY = 20;
 
-  constructor(
-    stream,
-    xref,
-    resources,
-    pdfFunctionFactory,
-    globalColorSpaceCache,
-    localColorSpaceCache
-  ) {
+  constructor(stream, cs, fn) {
     super();
-    if (!(stream instanceof BaseStream)) {
-      throw new FormatError("Mesh data is not a stream");
-    }
     const dict = stream.dict;
     this.shadingType = dict.get("ShadingType");
     this.bbox = lookupNormalRect(dict.getArray("BBox"), null);
-    const cs = ColorSpaceUtils.parse({
-      cs: dict.getRaw("CS") || dict.getRaw("ColorSpace"),
-      xref,
-      resources,
-      pdfFunctionFactory,
-      globalColorSpaceCache,
-      localColorSpaceCache,
-    });
     this.background = dict.has("Background")
       ? cs.getRgb(dict.get("Background"), 0)
-      : null;
-
-    const fnObj = dict.getRaw("Function");
-    const fn = fnObj
-      ? parseShadingFunction(fnObj, pdfFunctionFactory, 1, cs.numComps)
       : null;
 
     this.coords = [];
     this.colors = [];
     this.figures = [];
 
+    const bitsPerCoordinate = dict.get("BitsPerCoordinate"),
+      bitsPerComponent = dict.get("BitsPerComponent"),
+      bitsPerFlag = dict.get("BitsPerFlag");
+
+    if (![1, 2, 4, 8, 12, 16, 24, 32].includes(bitsPerCoordinate)) {
+      throw new FormatError(`Invalid /BitsPerCoordinate: ${bitsPerCoordinate}`);
+    }
+    if (![1, 2, 4, 8, 12, 16].includes(bitsPerComponent)) {
+      throw new FormatError(`Invalid /BitsPerComponent: ${bitsPerComponent}`);
+    }
+    if (
+      this.shadingType !== ShadingType.LATTICE_FORM_MESH &&
+      ![2, 4, 8].includes(bitsPerFlag)
+    ) {
+      throw new FormatError(`Invalid /BitsPerFlag: ${bitsPerFlag}`);
+    }
+
     const decodeContext = {
-      bitsPerCoordinate: dict.get("BitsPerCoordinate"),
-      bitsPerComponent: dict.get("BitsPerComponent"),
-      bitsPerFlag: dict.get("BitsPerFlag"),
+      bitsPerCoordinate,
+      bitsPerComponent,
+      bitsPerFlag,
       decode: dict.getArray("Decode"),
       colorFn: fn,
       colorSpace: cs,
@@ -1265,4 +1219,9 @@ function getTilingPatternIR(operatorList, dict, color, needsIsolation = true) {
   ];
 }
 
-export { clearPatternCaches, getTilingPatternIR, Pattern };
+export {
+  clearPatternCaches,
+  FunctionBasedShading,
+  getTilingPatternIR,
+  Pattern,
+};

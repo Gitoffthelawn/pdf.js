@@ -73,6 +73,8 @@ import { bidi } from "./bidi.js";
 import { Catalog } from "./catalog.js";
 import { ColorSpaceUtils } from "./colorspace_utils.js";
 import { createImage } from "./editor/pdf_images.js";
+import { ErrorFont } from "./fonts.js";
+import { EvalState } from "./evaluator.js";
 import { FileSpec } from "./file_spec.js";
 import { getMetrics } from "./metrics.js";
 import { getSoundFormat } from "./sound.js";
@@ -82,7 +84,6 @@ import { ObjectLoader } from "./object_loader.js";
 import { OperatorList } from "./operator_list.js";
 import { parseMarkedContentProps } from "./evaluator_utils.js";
 import { StringStream } from "./stream.js";
-import { XFAFactory } from "./xfa/factory.js";
 import { ZapfDingbatsEncoding } from "./encodings.js";
 
 class AnnotationFactory {
@@ -152,17 +153,41 @@ class AnnotationFactory {
       ? await this._getPageIndex(xref, ref, annotationGlobals.pdfManager)
       : null;
 
-    return annotationGlobals.pdfManager.ensure(this, "_create", [
-      xref,
-      ref,
-      annotationGlobals,
-      idFactory,
-      collectFields,
-      orphanFields,
-      collectByType,
-      pageIndex,
-      pageRef,
-    ]);
+    const annotation = await annotationGlobals.pdfManager.ensure(
+      this,
+      "_create",
+      [
+        xref,
+        ref,
+        annotationGlobals,
+        idFactory,
+        collectFields,
+        orphanFields,
+        collectByType,
+        pageIndex,
+        pageRef,
+      ]
+    );
+    if (annotation instanceof FreeTextAnnotation && annotation.hasTextContent) {
+      await annotationGlobals.pdfManager.ensure(
+        annotation,
+        "setAppearanceData",
+        [xref, annotationGlobals.globalColorSpaceCache]
+      );
+    }
+    const data = annotation?.data;
+    if (data && Object.hasOwn(data, "richText")) {
+      const { richText } = data;
+      if (richText && typeof richText === "string") {
+        const { getRichTextAsHtml } = await import(
+          /* webpackChunkName: "rich-text" */ "./xfa/rich_text.js"
+        );
+        data.richText = getRichTextAsHtml(richText);
+      } else {
+        data.richText = null;
+      }
+    }
+    return annotation;
   }
 
   /**
@@ -218,10 +243,10 @@ class AnnotationFactory {
 
     switch (subtype) {
       case "Link":
-        return new LinkAnnotation(parameters);
+        return LinkAnnotation.create(parameters);
 
       case "Text":
-        return new TextAnnotation(parameters);
+        return TextAnnotation.create(parameters);
 
       case "Widget":
         let fieldType = getInheritableProperty({ dict, key: "FT" });
@@ -229,73 +254,73 @@ class AnnotationFactory {
 
         switch (fieldType) {
           case "Tx":
-            return new TextWidgetAnnotation(parameters);
+            return TextWidgetAnnotation.create(parameters);
           case "Btn":
-            return new ButtonWidgetAnnotation(parameters);
+            return ButtonWidgetAnnotation.create(parameters);
           case "Ch":
-            return new ChoiceWidgetAnnotation(parameters);
+            return ChoiceWidgetAnnotation.create(parameters);
           case "Sig":
-            return new SignatureWidgetAnnotation(parameters);
+            return SignatureWidgetAnnotation.create(parameters);
         }
         warn(
           `Unimplemented widget field type "${fieldType}", ` +
             "falling back to base field type."
         );
-        return new WidgetAnnotation(parameters);
+        return WidgetAnnotation.create(parameters);
 
       case "Popup":
-        return new PopupAnnotation(parameters);
+        return PopupAnnotation.create(parameters);
 
       case "FreeText":
-        return new FreeTextAnnotation(parameters);
+        return FreeTextAnnotation.create(parameters);
 
       case "Line":
-        return new LineAnnotation(parameters);
+        return LineAnnotation.create(parameters);
 
       case "Square":
-        return new SquareAnnotation(parameters);
+        return SquareAnnotation.create(parameters);
 
       case "Circle":
-        return new CircleAnnotation(parameters);
+        return CircleAnnotation.create(parameters);
 
       case "PolyLine":
-        return new PolylineAnnotation(parameters);
+        return PolylineAnnotation.create(parameters);
 
       case "Polygon":
-        return new PolygonAnnotation(parameters);
+        return PolygonAnnotation.create(parameters);
 
       case "Caret":
-        return new CaretAnnotation(parameters);
+        return CaretAnnotation.create(parameters);
 
       case "Ink":
-        return new InkAnnotation(parameters);
+        return InkAnnotation.create(parameters);
 
       case "Highlight":
-        return new HighlightAnnotation(parameters);
+        return HighlightAnnotation.create(parameters);
 
       case "Underline":
-        return new UnderlineAnnotation(parameters);
+        return UnderlineAnnotation.create(parameters);
 
       case "Squiggly":
-        return new SquigglyAnnotation(parameters);
+        return SquigglyAnnotation.create(parameters);
 
       case "StrikeOut":
-        return new StrikeOutAnnotation(parameters);
+        return StrikeOutAnnotation.create(parameters);
 
       case "Stamp":
-        return new StampAnnotation(parameters);
+        return StampAnnotation.create(parameters);
 
       case "FileAttachment":
-        return new FileAttachmentAnnotation(parameters);
+        return FileAttachmentAnnotation.create(parameters);
 
       case "RichMedia":
-        return new RichMediaAnnotation(parameters);
+        return RichMediaAnnotation.create(parameters);
 
       case "Screen":
-        return new ScreenAnnotation(parameters);
+        return ScreenAnnotation.create(parameters);
 
       case "Sound":
-        return new SoundAnnotation(parameters);
+        return SoundAnnotation.create(parameters);
 
       default:
         if (!collectFields) {
@@ -308,7 +333,7 @@ class AnnotationFactory {
             );
           }
         }
-        return new Annotation(parameters);
+        return Annotation.create(parameters);
     }
   }
 
@@ -372,9 +397,10 @@ class AnnotationFactory {
   /**
    * Get platform-rendering data for a serialized editor annotation.
    * @param {object} annotation - Serialized annotation data.
+   * @param {XRef} sourceXref - The cross-reference table of the source PDF.
    * @returns {object | null}
    */
-  static getPrintData(annotation) {
+  static getPrintData(annotation, sourceXref) {
     if (
       typeof PDFJSDev !== "undefined" &&
       !PDFJSDev.test("TESTING || MOZCENTRAL")
@@ -383,7 +409,7 @@ class AnnotationFactory {
     }
     switch (annotation?.annotationType) {
       case AnnotationEditorType.FREETEXT:
-        return FreeTextAnnotation.getPrintData(annotation);
+        return FreeTextAnnotation.getPrintData(annotation, sourceXref);
       default:
         return null;
     }
@@ -397,9 +423,17 @@ class AnnotationFactory {
     imagePromises,
     changes
   ) {
-    let baseFontRef;
     const promises = [];
     const { isOffscreenCanvasSupported } = evaluator.options;
+    // The generated FreeText appearances share one font object.
+    let fontRef = null;
+    const getFontRef = font => {
+      if (!fontRef) {
+        fontRef = xref.getNewTemporaryRef();
+        changes.put(fontRef, { data: font });
+      }
+      return fontRef;
+    };
 
     for (const annotation of annotations) {
       if (annotation.deleted) {
@@ -407,22 +441,11 @@ class AnnotationFactory {
       }
       switch (annotation.annotationType) {
         case AnnotationEditorType.FREETEXT:
-          if (!annotation.appearanceRef && !baseFontRef) {
-            const baseFont = new Dict(xref);
-            baseFont.setIfName("BaseFont", "Helvetica");
-            baseFont.setIfName("Type", "Font");
-            baseFont.setIfName("Subtype", "Type1");
-            baseFont.setIfName("Encoding", "WinAnsiEncoding");
-            baseFontRef = xref.getNewTemporaryRef();
-            changes.put(baseFontRef, {
-              data: baseFont,
-            });
-          }
           promises.push(
             FreeTextAnnotation.createNewAnnotation(xref, annotation, changes, {
               evaluator,
               task,
-              baseFontRef,
+              getFontRef,
             })
           );
           break;
@@ -565,7 +588,12 @@ class AnnotationFactory {
             } = image;
             const imageRef =
               imageRenderStream ||
-              new JpegStream(imageStream, imageStream.length);
+              new JpegStream(
+                imageStream,
+                imageStream.length,
+                null,
+                xref.pdfManager
+              );
             if (smaskStream || smaskRenderStream) {
               imageRef.dict.set("SMask", smaskRenderStream || smaskStream);
             }
@@ -603,33 +631,6 @@ class AnnotationFactory {
     }
 
     return Promise.all(promises);
-  }
-}
-
-function getRgbColor(color, defaultColor = new Uint8ClampedArray(3)) {
-  if (!Array.isArray(color)) {
-    return defaultColor;
-  }
-
-  const rgbColor = defaultColor || new Uint8ClampedArray(3);
-  switch (color.length) {
-    case 0: // Transparent, which we indicate with a null value
-      return null;
-
-    case 1: // Convert grayscale to RGB
-      ColorSpaceUtils.gray.getRgbItem(color, 0, rgbColor, 0);
-      return rgbColor;
-
-    case 3: // Convert RGB percentages to RGB
-      ColorSpaceUtils.rgb.getRgbItem(color, 0, rgbColor, 0);
-      return rgbColor;
-
-    case 4: // Convert CMYK to RGB
-      ColorSpaceUtils.cmyk.getRgbItem(color, 0, rgbColor, 0);
-      return rgbColor;
-
-    default:
-      return defaultColor;
   }
 }
 
@@ -728,18 +729,70 @@ function writeLineToCurveToAppearance(data, buffer, maybeClose = false) {
   }
 }
 
+function getNormalAppearance(dict) {
+  const appearanceStates = dict.get("AP");
+  let normal = appearanceStates instanceof Dict && appearanceStates.get("N");
+  if (normal instanceof Dict) {
+    // /AS selects the stream when /N is an appearance state dictionary.
+    const state = dict.get("AS");
+    normal = state instanceof Name && normal.get(state.name);
+  }
+  return normal instanceof BaseStream ? normal : null;
+}
+
 class Annotation {
+  #cmyk;
+
+  static _hasDefaultAppearance = false;
+
   appearance = null;
 
   _oc = undefined;
 
-  constructor(params) {
-    const { annotationGlobals, dict, orphanFields, ref, subtype, xref } =
-      params;
+  static async create(params) {
+    const { annotationGlobals, dict, orphanFields, ref, xref } = params;
     const parentRef = orphanFields?.get(ref);
     if (parentRef) {
       dict.set("Parent", parentRef);
     }
+    // Generated appearances can use these colors during construction.
+    if (this._hasCmykColor(dict)) {
+      params.cmyk = await ColorSpaceUtils.getCmyk(xref);
+    }
+    if (this._hasDefaultAppearance) {
+      const da =
+        getInheritableProperty({ dict, key: "DA" }) ||
+        annotationGlobals.acroForm.get("DA");
+      params.defaultAppearance = typeof da === "string" ? da : "";
+      params.defaultAppearanceData = await parseDefaultAppearance(
+        params.defaultAppearance,
+        xref
+      );
+    }
+    return new this(params);
+  }
+
+  // Over-approximate the colors which `_getRgbColor` may convert: popups and
+  // grouped replies use the color of a related annotation.
+  static _hasCmykColor(dict) {
+    const isCmyk = color => Array.isArray(color) && color.length === 4;
+    const mk = dict.get("MK"),
+      parent = dict.get("Parent");
+    return (
+      isCmyk(dict.get("C")) ||
+      isCmyk(dict.get("IC")) ||
+      (mk instanceof Dict && (isCmyk(mk.get("BC")) || isCmyk(mk.get("BG")))) ||
+      [
+        parent,
+        dict.get("IRT"),
+        parent instanceof Dict && parent.get("IRT"),
+      ].some(related => related instanceof Dict && isCmyk(related.get("C")))
+    );
+  }
+
+  constructor(params) {
+    const { annotationGlobals, dict, subtype, xref } = params;
+    this.#cmyk = params.cmyk;
 
     this.setTitle(dict.get("T"));
     this.setContents(dict.get("Contents"));
@@ -748,7 +801,7 @@ class Annotation {
     this.setRectangle(dict.getArray("Rect"));
     this.setColor(dict.getArray("C"));
     this.setBorderStyle(dict);
-    this.setAppearance(dict);
+    this.appearance = getNormalAppearance(dict);
     this.#setOptionalContent(xref, dict);
 
     const MK = dict.get("MK");
@@ -789,6 +842,11 @@ class Annotation {
       isEditable: false,
       structParent: -1,
     };
+
+    if (params.defaultAppearanceData) {
+      this._defaultAppearance = params.defaultAppearance;
+      this.data.defaultAppearanceData = params.defaultAppearanceData;
+    }
 
     if (annotationGlobals.structTreeRoot) {
       let structParent = dict.get("StructParent");
@@ -969,17 +1027,31 @@ class Annotation {
     return { str, dir };
   }
 
-  setDefaultAppearance(params) {
-    const { dict, annotationGlobals } = params;
+  // CMYK colors use the ICC profile only if `_hasCmykColor` finds them.
+  _getRgbColor(color, defaultColor = new Uint8ClampedArray(3)) {
+    if (!Array.isArray(color)) {
+      return defaultColor;
+    }
 
-    const defaultAppearance =
-      getInheritableProperty({ dict, key: "DA" }) ||
-      annotationGlobals.acroForm.get("DA");
-    this._defaultAppearance =
-      typeof defaultAppearance === "string" ? defaultAppearance : "";
-    this.data.defaultAppearanceData = parseDefaultAppearance(
-      this._defaultAppearance
-    );
+    let colorSpace;
+    switch (color.length) {
+      case 0:
+        return null; // Transparent.
+      case 1:
+        colorSpace = ColorSpaceUtils.gray;
+        break;
+      case 3:
+        colorSpace = ColorSpaceUtils.rgb;
+        break;
+      case 4:
+        colorSpace = this.#cmyk ?? ColorSpaceUtils.deviceCmyk;
+        break;
+      default:
+        return defaultColor;
+    }
+    const rgb = defaultColor ?? new Uint8ClampedArray(3);
+    colorSpace.getRgbItem(color, 0, rgb, 0);
+    return rgb;
   }
 
   /**
@@ -1069,7 +1141,7 @@ class Annotation {
    *                        4 (CMYK) elements
    */
   setColor(color) {
-    this.color = getRgbColor(color);
+    this.color = this._getRgbColor(color);
   }
 
   /**
@@ -1131,8 +1203,8 @@ class Annotation {
    */
   setBorderAndBackgroundColors(mk) {
     if (mk instanceof Dict) {
-      this.borderColor = getRgbColor(mk.getArray("BC"), null);
-      this.backgroundColor = getRgbColor(mk.getArray("BG"), null);
+      this.borderColor = this._getRgbColor(mk.getArray("BC"), null);
+      this.backgroundColor = this._getRgbColor(mk.getArray("BG"), null);
     } else {
       this.borderColor = this.backgroundColor = null;
     }
@@ -1189,40 +1261,6 @@ class Annotation {
       // See also https://github.com/mozilla/pdf.js/issues/6179.
       this.borderStyle.setWidth(0);
       this._noBorderEntries = true;
-    }
-  }
-
-  /**
-   * Set the (normal) appearance.
-   * @public
-   * @memberof Annotation
-   * @param {Dict} dict - The annotation's data dictionary
-   */
-  setAppearance(dict) {
-    const appearanceStates = dict.get("AP");
-    if (!(appearanceStates instanceof Dict)) {
-      return;
-    }
-
-    // In case the normal appearance is a stream, then it is used directly.
-    const normalAppearanceState = appearanceStates.get("N");
-    if (normalAppearanceState instanceof BaseStream) {
-      this.appearance = normalAppearanceState;
-      return;
-    }
-    if (!(normalAppearanceState instanceof Dict)) {
-      return;
-    }
-
-    // In case the normal appearance is a dictionary, the `AS` entry provides
-    // the key of the stream in this dictionary.
-    const as = dict.get("AS");
-    if (!(as instanceof Name)) {
-      return;
-    }
-    const appearance = normalAppearanceState.get(as.name);
-    if (appearance instanceof BaseStream) {
-      this.appearance = appearance;
     }
   }
 
@@ -1313,11 +1351,14 @@ class Annotation {
       isUsingOwnCanvas,
     ]);
 
+    const initialState = new EvalState();
+    initialState.ctm = Util.transform(transform, matrix);
     await evaluator.getOperatorList({
       stream: appearance,
       task,
       resources,
       operatorList: opList,
+      initialState,
       fallbackFontDict: this._fallbackFontDict,
     });
     opList.addOp(OPS.endAnnotation, []);
@@ -1357,10 +1398,7 @@ class Annotation {
     let firstPositionY = Infinity;
     let firstPosition = null;
     const sink = {
-      desiredSize: Math.Infinity,
-      ready: true,
-
-      enqueue(chunk, size) {
+      enqueue(chunk) {
         for (const item of chunk.items) {
           if (item.str === undefined) {
             continue;
@@ -1380,7 +1418,6 @@ class Annotation {
       stream: this.appearance,
       task,
       resources,
-      includeMarkedContent: true,
       keepWhiteSpace: true,
       sink,
       viewBox,
@@ -1725,6 +1762,10 @@ class AnnotationBorderStyle {
 }
 
 class MarkupAnnotation extends Annotation {
+  _getInteriorColor(dict) {
+    return getPdfColorArray(this._getRgbColor(dict.getArray("IC"), null));
+  }
+
   constructor(params) {
     super(params);
 
@@ -1791,7 +1832,7 @@ class MarkupAnnotation extends Annotation {
     this.data.popupRef = popupRef instanceof Ref ? popupRef.toString() : null;
 
     if (dict.has("RC")) {
-      this.data.richText = XFAFactory.getRichTextAsHtml(dict.get("RC"));
+      this.data.richText = dict.get("RC");
     }
   }
 
@@ -1941,7 +1982,7 @@ class MarkupAnnotation extends Annotation {
       ap ? { ap } : {}
     );
 
-    const newAnnotation = new this.prototype.constructor({
+    const newAnnotation = await this.create({
       dict: annotationDict,
       xref,
       annotationGlobals,
@@ -1957,6 +1998,8 @@ class MarkupAnnotation extends Annotation {
 }
 
 class WidgetAnnotation extends Annotation {
+  static _hasDefaultAppearance = true;
+
   constructor(params) {
     super(params);
 
@@ -1972,12 +2015,8 @@ class WidgetAnnotation extends Annotation {
       data.actions = collectActions(xref, dict, AnnotationActionEventType);
     }
 
-    let fieldValue = getInheritableProperty({
-      dict,
-      key: "V",
-      getArray: true,
-    });
-    data.fieldValue = this._decodeFormValue(fieldValue);
+    const fieldType = getInheritableProperty({ dict, key: "FT" });
+    data.fieldType = fieldType instanceof Name ? fieldType.name : null;
 
     const defaultFieldValue = getInheritableProperty({
       dict,
@@ -1986,33 +2025,29 @@ class WidgetAnnotation extends Annotation {
     });
     data.defaultFieldValue = this._decodeFormValue(defaultFieldValue);
 
-    if (fieldValue === undefined && annotationGlobals.xfaDatasets) {
-      // Try to figure out if we have something in the xfa dataset.
-      const path = this._title.str;
-      if (path) {
-        this._hasValueFromXFA = true;
-        data.fieldValue = fieldValue =
-          annotationGlobals.xfaDatasets.getValue(path);
-      }
-    }
-
-    // When no "V" entry exists, let the fieldValue fallback to the "DV" entry
-    // (fixes issue13823.pdf).
-    if (fieldValue === undefined && data.defaultFieldValue !== null) {
-      data.fieldValue = data.defaultFieldValue;
+    const fieldValue = getInheritableProperty({
+      dict,
+      key: "V",
+      getArray: true,
+    });
+    const { xfaDatasets } = annotationGlobals;
+    const path = this._title.str;
+    if (fieldValue !== undefined) {
+      data.fieldValue = this._decodeFormValue(fieldValue);
+    } else if (xfaDatasets && path) {
+      this._hasValueFromXFA = true;
+      data.fieldValue = xfaDatasets.getValue(path);
+    } else {
+      // Some non-text fields rely on /DV when /V is missing (issue 13823).
+      data.fieldValue = data.fieldType === "Tx" ? null : data.defaultFieldValue;
     }
 
     data.alternativeText = stringToPDFString(dict.get("TU") || "");
-
-    this.setDefaultAppearance(params);
 
     data.hasAppearance ||=
       this._needAppearances &&
       data.fieldValue !== undefined &&
       data.fieldValue !== null;
-
-    const fieldType = getInheritableProperty({ dict, key: "FT" });
-    data.fieldType = fieldType instanceof Name ? fieldType.name : null;
 
     const localResources = getInheritableProperty({ dict, key: "DR" });
     const acroFormResources = annotationGlobals.acroForm.get("DR");
@@ -2062,6 +2097,20 @@ class WidgetAnnotation extends Annotation {
       return stringToPDFString(formValue);
     }
     return null;
+  }
+
+  _ensureDefaultAppearance() {
+    if (this._defaultAppearance) {
+      return;
+    }
+    // DA is required. If Helvetica is missing, the evaluator supplies a font.
+    const appearanceData = {
+      fontName: "Helvetica",
+      fontSize: 0,
+      fontColor: new Uint8ClampedArray(3),
+    };
+    this.data.defaultAppearanceData = appearanceData;
+    this._defaultAppearance = createDefaultAppearance(appearanceData);
   }
 
   /**
@@ -2544,16 +2593,7 @@ class WidgetAnnotation extends Annotation {
       [totalWidth, totalHeight] = [totalHeight, totalWidth];
     }
 
-    if (!this._defaultAppearance) {
-      // The DA is required and must be a string.
-      // If there is no font named Helvetica in the resource dictionary,
-      // the evaluator will fall back to a default font.
-      // Doing so prevents exceptions and allows saving/printing
-      // the file as expected.
-      this.data.defaultAppearanceData = parseDefaultAppearance(
-        (this._defaultAppearance = "/Helvetica 0 Tf 0 g")
-      );
-    }
+    this._ensureDefaultAppearance();
 
     if (
       !this.data.defaultAppearanceData.fontSize &&
@@ -3275,14 +3315,21 @@ class TextWidgetAnnotation extends WidgetAnnotation {
     // content we get is more or less (modulo whitespaces) the same as the
     // field value we just ignore it.
     const allText = text.join("\n");
-    if (allText === this.data.fieldValue) {
+    const { fieldValue } = this.data;
+    if (allText === fieldValue) {
       return;
     }
-    const regex = allText.replaceAll(/([.*+?^${}()|[\]\\])|(\s+)/g, (_m, p1) =>
-      p1 ? `\\${p1}` : "\\s+"
-    );
-    if (new RegExp(`^\\s*${regex}\\s*$`).test(this.data.fieldValue)) {
-      this.data.textContent = this.data.fieldValue.split("\n");
+    const normalizedText = allText.replaceAll(/\s+/g, " ");
+    let normalizedValue = fieldValue.replaceAll(/\s+/g, " ");
+    // Whitespace at either edge of the appearance must also be in the value.
+    if (!normalizedText.startsWith(" ")) {
+      normalizedValue = normalizedValue.trimStart();
+    }
+    if (!normalizedText.endsWith(" ")) {
+      normalizedValue = normalizedValue.trimEnd();
+    }
+    if (normalizedText === normalizedValue) {
+      this.data.textContent = fieldValue.split("\n");
     }
   }
 
@@ -3397,13 +3444,7 @@ class ButtonWidgetAnnotation extends WidgetAnnotation {
 
   async getOperatorList(evaluator, task, intent, annotationStorage) {
     if (this.data.pushButton) {
-      return super.getOperatorList(
-        evaluator,
-        task,
-        intent,
-        false, // we use normalAppearance to render the button
-        annotationStorage
-      );
+      return super.getOperatorList(evaluator, task, intent, annotationStorage);
     }
 
     if (
@@ -4182,16 +4223,7 @@ class ChoiceWidgetAnnotation extends WidgetAnnotation {
       }
     }
 
-    if (!this._defaultAppearance) {
-      // The DA is required and must be a string.
-      // If there is no font named Helvetica in the resource dictionary,
-      // the evaluator will fall back to a default font.
-      // Doing so prevents exceptions and allows saving/printing
-      // the file as expected.
-      this.data.defaultAppearanceData = parseDefaultAppearance(
-        (this._defaultAppearance = "/Helvetica 0 Tf 0 g")
-      );
-    }
+    this._ensureDefaultAppearance();
 
     const font = await WidgetAnnotation._getFontData(
       evaluator,
@@ -4430,7 +4462,7 @@ class PopupAnnotation extends Annotation {
     this.data.contentsObj = this._contents;
 
     if (parentItem.has("RC")) {
-      this.data.richText = XFAFactory.getRichTextAsHtml(parentItem.get("RC"));
+      this.data.richText = parentItem.get("RC");
     }
 
     this.data.open = !!dict.get("Open");
@@ -4454,6 +4486,10 @@ class PopupAnnotation extends Annotation {
 }
 
 class FreeTextAnnotation extends MarkupAnnotation {
+  static _hasDefaultAppearance = true;
+
+  static #helveticaFonts = new WeakMap();
+
   constructor(params) {
     super(params);
 
@@ -4465,19 +4501,10 @@ class FreeTextAnnotation extends MarkupAnnotation {
     // We want to be able to add mouse listeners to the annotation.
     this.data.noHTML = false;
 
-    const { annotationGlobals, xref } = params;
-    this.setDefaultAppearance(params);
+    const { xref } = params;
     this._hasAppearance = !!this.appearance;
 
-    if (this._hasAppearance) {
-      const { fontColor, fontSize } = parseAppearanceStream(
-        this.appearance,
-        xref,
-        annotationGlobals.globalColorSpaceCache
-      );
-      this.data.defaultAppearanceData.fontColor = fontColor;
-      this.data.defaultAppearanceData.fontSize = fontSize || 10;
-    } else {
+    if (!this._hasAppearance) {
       this.data.defaultAppearanceData.fontSize ||= 10;
       const { fontColor, fontSize } = this.data.defaultAppearanceData;
       if (this._contents.str) {
@@ -4511,12 +4538,23 @@ class FreeTextAnnotation extends MarkupAnnotation {
     }
   }
 
+  async setAppearanceData(xref, globalColorSpaceCache) {
+    const { fontColor, fontSize } = await parseAppearanceStream(
+      this.appearance,
+      xref,
+      globalColorSpaceCache
+    );
+    this.data.defaultAppearanceData.fontColor = fontColor;
+    this.data.defaultAppearanceData.fontSize = fontSize || 10;
+  }
+
   get hasTextContent() {
     return this._hasAppearance;
   }
 
   static createNewDict(annotation, xref, { apRef, ap }) {
     const {
+      appearanceChanged,
       color,
       date,
       fontSize,
@@ -4551,19 +4589,33 @@ class FreeTextAnnotation extends MarkupAnnotation {
       const n = new Dict(xref);
       freetext.set("AP", n);
       n.set("N", apRef || ap);
+    } else if (oldAnnotation && appearanceChanged) {
+      // Drop the stale appearance if we couldn't generate a replacement.
+      freetext.delete("AP");
     }
 
     return freetext;
   }
 
-  static getPrintData({ color, fontSize, rect, rotation, value }) {
-    if (
-      typeof PDFJSDev !== "undefined" &&
-      !PDFJSDev.test("TESTING || MOZCENTRAL")
-    ) {
-      throw new Error("Not implemented: getPrintData");
+  static #canReuseAppearance({ appearanceChanged, id, oldAnnotation }, xref) {
+    if (appearanceChanged !== false) {
+      return false;
     }
-    if (!color || !value) {
+    // `oldAnnotation` is only set once the annotation is being saved.
+    try {
+      const dict = oldAnnotation ?? xref.fetchIfRef(Ref.fromString(id));
+      return dict instanceof Dict && !!getNormalAppearance(dict);
+    } catch (reason) {
+      if (reason instanceof MissingDataException) {
+        throw reason;
+      }
+      return false;
+    }
+  }
+
+  static getPrintData(annotation, xref) {
+    const { color, fontSize, rect, rotation, value } = annotation;
+    if (!color || !value || this.#canReuseAppearance(annotation, xref)) {
       return null;
     }
     const width = rect[2] - rect[0];
@@ -4583,46 +4635,40 @@ class FreeTextAnnotation extends MarkupAnnotation {
     };
   }
 
-  static async createNewAppearanceStream(annotation, xref, params) {
-    if (
-      (typeof PDFJSDev === "undefined" ||
-        PDFJSDev.test("TESTING || MOZCENTRAL")) &&
-      annotation.appearanceRef
-    ) {
-      // Use the platform-rendered appearance.
+  static #getHelveticaFontDict({ fontCache }) {
+    return this.#helveticaFonts.getOrInsertComputed(fontCache, () => {
+      const font = new Dict();
+      font.setIfName("BaseFont", "Helvetica");
+      font.setIfName("Type", "Font");
+      font.setIfName("Subtype", "Type1");
+      font.setIfName("Encoding", "WinAnsiEncoding");
+      return font;
+    });
+  }
+
+  static async createNewAppearanceStream(
+    annotation,
+    xref,
+    { evaluator, getFontRef, task }
+  ) {
+    const { appearanceRef, color, fontSize, rect, rotation, value } =
+      annotation;
+    if (!color || appearanceRef || this.#canReuseAppearance(annotation, xref)) {
       return null;
     }
 
-    const { baseFontRef, evaluator, task } = params;
-    const { color, fontSize, rect, rotation, value } = annotation;
-    if (!color) {
-      return null;
-    }
-
-    const resources = new Dict(xref);
-    const font = new Dict(xref);
-
-    if (baseFontRef) {
-      font.set("Helv", baseFontRef);
-    } else {
-      const baseFont = new Dict(xref);
-      baseFont.setIfName("BaseFont", "Helvetica");
-      baseFont.setIfName("Type", "Font");
-      baseFont.setIfName("Subtype", "Type1");
-      baseFont.setIfName("Encoding", "WinAnsiEncoding");
-      font.set("Helv", baseFont);
-    }
-    resources.set("Font", font);
-
-    const helv = await WidgetAnnotation._getFontData(
-      evaluator,
-      task,
-      {
-        fontName: "Helv",
-        fontSize,
-      },
-      resources
+    // Load the dictionary itself: the evaluator may belong to the source PDF
+    // whereas the font ref belongs to the output PDF.
+    const fontDict = this.#getHelveticaFontDict(evaluator);
+    const { font: helv } = await evaluator.loadFont(
+      "Helv",
+      fontDict,
+      Dict.empty,
+      task
     );
+    if (helv instanceof ErrorFont) {
+      return null;
+    }
 
     const [x1, y1, x2, y2] = rect;
     let w = x2 - x1;
@@ -4706,6 +4752,11 @@ class FreeTextAnnotation extends MarkupAnnotation {
     buffer.push("ET", "Q");
     const appearance = buffer.join("\n");
 
+    const font = new Dict(xref);
+    font.set("Helv", getFontRef?.(fontDict) ?? fontDict);
+    const resources = new Dict(xref);
+    resources.set("Font", font);
+
     const appearanceStreamDict = new Dict(xref);
     appearanceStreamDict.set("FormType", 1);
     appearanceStreamDict.setIfName("Subtype", "Form");
@@ -4739,10 +4790,9 @@ class LineAnnotation extends MarkupAnnotation {
       const strokeColor = getPdfColorArray(this.color, [0, 0, 0]);
       const strokeAlpha = dict.get("CA");
 
-      const interiorColor = getRgbColor(dict.getArray("IC"), null);
+      const fillColor = this._getInteriorColor(dict);
       // The default fill color is transparent. Setting the fill colour is
       // necessary if/when we want to add support for non-default line endings.
-      const fillColor = getPdfColorArray(interiorColor);
       const fillAlpha = fillColor ? strokeAlpha : null;
 
       const borderWidth = this.borderStyle.width || 1,
@@ -4798,9 +4848,8 @@ class SquareAnnotation extends MarkupAnnotation {
       const strokeColor = getPdfColorArray(this.color, [0, 0, 0]);
       const strokeAlpha = dict.get("CA");
 
-      const interiorColor = getRgbColor(dict.getArray("IC"), null);
+      const fillColor = this._getInteriorColor(dict);
       // The default fill color is transparent.
-      const fillColor = getPdfColorArray(interiorColor);
       const fillAlpha = fillColor ? strokeAlpha : null;
 
       if (this.borderStyle.width === 0 && !fillColor) {
@@ -4844,9 +4893,8 @@ class CircleAnnotation extends MarkupAnnotation {
       const strokeColor = getPdfColorArray(this.color, [0, 0, 0]);
       const strokeAlpha = dict.get("CA");
 
-      const interiorColor = getRgbColor(dict.getArray("IC"), null);
+      const fillColor = this._getInteriorColor(dict);
       // The default fill color is transparent.
-      const fillColor = getPdfColorArray(interiorColor);
       const fillAlpha = fillColor ? strokeAlpha : null;
 
       if (this.borderStyle.width === 0 && !fillColor) {
@@ -4928,8 +4976,7 @@ class PolylineAnnotation extends MarkupAnnotation {
       const strokeColor = getPdfColorArray(this.color, [0, 0, 0]);
       const strokeAlpha = dict.get("CA");
 
-      let fillColor = getRgbColor(dict.getArray("IC"), null);
-      fillColor &&= getPdfColorArray(fillColor);
+      const fillColor = this._getInteriorColor(dict);
 
       let operator;
       if (fillColor) {

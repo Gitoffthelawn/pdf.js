@@ -240,14 +240,6 @@ const defaultOptions = new Map([
       kind: OptionKind.VIEWER + OptionKind.PREFERENCE,
     },
   ],
-  [
-    "debuggerSrc",
-    {
-      /** @type {string} */
-      value: "./debugger.mjs",
-      kind: OptionKind.VIEWER,
-    },
-  ],
   ...(typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")
     ? [
         [
@@ -605,14 +597,6 @@ const defaultOptions = new Map([
     },
   ],
   [
-    "minDurationToUpdateCanvas",
-    {
-      /** @type {number} */
-      value: 500, // ms
-      kind: OptionKind.VIEWER,
-    },
-  ],
-  [
     "forcePageColors",
     {
       /** @type {boolean} */
@@ -761,6 +745,14 @@ const defaultOptions = new Map([
     },
   ],
   [
+    "debugTextLayerFonts",
+    {
+      /** @type {boolean} */
+      value: false,
+      kind: OptionKind.API,
+    },
+  ],
+  [
     "disableAutoFetch",
     {
       /** @type {boolean} */
@@ -857,14 +849,6 @@ const defaultOptions = new Map([
           : PDFJSDev.test("MOZCENTRAL")
             ? "resource://pdf.js/web/iccs/"
             : "../web/iccs/",
-      kind: OptionKind.API,
-    },
-  ],
-  [
-    "isOffscreenCanvasSupported",
-    {
-      /** @type {boolean} */
-      value: true,
       kind: OptionKind.API,
     },
   ],

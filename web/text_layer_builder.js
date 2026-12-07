@@ -86,6 +86,9 @@ class TextLayerBuilder {
     this.div = document.createElement("div");
     this.div.tabIndex = 0;
     this.div.className = "textLayer";
+    if (pdfPage.loadingParams.debugTextLayerFonts) {
+      this.div.classList.add("debugFonts");
+    }
   }
 
   /**
@@ -104,12 +107,10 @@ class TextLayerBuilder {
 
     this.cancel();
     this.#textLayer = new TextLayer({
-      textContentSource: this.pdfPage.streamTextContent(
-        textContentParams || {
-          includeMarkedContent: true,
-          disableNormalization: true,
-        }
-      ),
+      textContentSource: this.pdfPage.streamTextContent({
+        includeTextLayerFonts: true,
+        ...(textContentParams || { enableNormalization: false }),
+      }),
       images,
       container: this.div,
       viewport,

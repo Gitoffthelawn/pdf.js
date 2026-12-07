@@ -62,7 +62,6 @@ import {
   RefSet,
 } from "./primitives.js";
 import { FunctionType, PDFFunctionFactory } from "./function.js";
-import { getXfaFontDict, getXfaFontName } from "./xfa_fonts.js";
 import { NullStream, Stream } from "./stream.js";
 import { BaseStream } from "./base_stream.js";
 import { calculateMD5 } from "./calculate_md5.js";
@@ -74,13 +73,13 @@ import { Linearization } from "./parser.js";
 import { LocalColorSpaceCache } from "./image_utils.js";
 import { ObjectLoader } from "./object_loader.js";
 import { OperatorList } from "./operator_list.js";
-import { PageAnnotationFlattener } from "./flattener.js";
 import { PartialEvaluator } from "./evaluator.js";
 import { PDFImage } from "./image.js";
 import { StreamsSequenceStream } from "./decode_stream.js";
 import { stringToPDFString } from "./string_utils.js";
 import { StructTreePage } from "./struct_tree.js";
-import { XFAFactory } from "./xfa/factory.js";
+import { TextExtraction } from "./text_extraction.js";
+import { WasmImage } from "./wasm_image.js";
 import { XRef } from "./xref.js";
 
 const LETTER_SIZE_MEDIABOX = [0, 0, 612, 792];
@@ -449,6 +448,9 @@ class Page {
   }
 
   async flattenAnnotations(handler, task, options) {
+    const { PageAnnotationFlattener } = await import(
+      /* webpackChunkName: "flatten" */ "./flattener.js"
+    );
     return new PageAnnotationFlattener({
       ...options,
       page: this,
@@ -581,7 +583,7 @@ class Page {
         contentStream.dict,
         RESOURCES_KEYS_OPERATOR_LIST
       );
-      const opList = new OperatorList(intent, sink);
+      const opList = new OperatorList(intent, sink, this.evaluatorOptions);
       handler.send("StartRenderPage", {
         transparency: partialEvaluator.hasBlendModes(
           resources,
@@ -691,8 +693,9 @@ class Page {
   async extractTextContent({
     handler,
     task,
-    includeMarkedContent,
-    disableNormalization,
+    enableMarkedContent,
+    enableNormalization,
+    includeTextLayerFonts = false,
     sink,
     intersector = null,
   }) {
@@ -711,18 +714,25 @@ class Page {
     );
 
     const partialEvaluator = this._createPartialEvaluator(handler);
+    // Send the page's text content in a single chunk.
+    const textExtraction = new TextExtraction(sink, {
+      idFactory: includeTextLayerFonts ? this._localIdFactory : null,
+      buffered: true,
+      debugFonts: this.evaluatorOptions.debugTextLayerFonts,
+      intersector,
+    });
 
-    return partialEvaluator.getTextContent({
+    await partialEvaluator.getTextContent({
       stream: contentStream,
       task,
       resources,
-      includeMarkedContent,
-      disableNormalization,
-      sink,
+      enableMarkedContent,
+      enableNormalization,
+      sink: textExtraction,
       viewBox: this.view,
       lang,
-      intersector,
     });
+    textExtraction.send();
   }
 
   async getStructTree() {
@@ -808,8 +818,10 @@ class Page {
         this.extractTextContent({
           handler,
           task,
-          includeMarkedContent: false,
-          disableNormalization: false,
+          enableMarkedContent: false,
+          // Preserve the original glyph text, including ligatures, in the
+          // text under annotations.
+          enableNormalization: false,
           sink: null,
           intersector,
         }).then(() => {
@@ -1034,6 +1046,8 @@ class PDFDocument {
 
   #version = null;
 
+  xfaFactory = null;
+
   constructor(pdfManager, stream) {
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING")) {
       assert(
@@ -1093,9 +1107,10 @@ class PDFDocument {
     });
   }
 
-  parse(recoveryMode) {
-    this.xref.parse(recoveryMode);
+  async parse(recoveryMode) {
+    await this.xref.parse(recoveryMode);
     this.catalog = new Catalog(this.pdfManager, this.xref);
+    this.xfaFactory = null;
   }
 
   get linearization() {
@@ -1353,12 +1368,14 @@ class PDFDocument {
     );
   }
 
-  get xfaFactory() {
-    let data;
-    if (this.pdfManager.enableXfa && this.hasOnlyXfa) {
-      data = this.xfaData;
+  async loadXfaFactory() {
+    const data = this.hasOnlyXfa && this.xfaData;
+    if (data) {
+      const { XFAFactory } = await import(
+        /* webpackChunkName: "xfa" */ "./xfa/factory.js"
+      );
+      this.xfaFactory = new XFAFactory(data);
     }
-    return shadow(this, "xfaFactory", data ? new XFAFactory(data) : null);
   }
 
   get isPureXfa() {
@@ -1382,15 +1399,18 @@ class PDFDocument {
     if (!acroForm) {
       return;
     }
-    const resources = await acroForm.getAsync("DR");
-    if (!(resources instanceof Dict)) {
-      return;
+    // Without any fonts in /DR, the XFA layout still needs a font finder:
+    // the fonts it uses are then all loaded as missing fonts.
+    let resources = await acroForm.getAsync("DR");
+    if (resources instanceof Dict) {
+      await ObjectLoader.load(resources, ["Font"], this.xref);
+    } else {
+      resources = Dict.empty;
     }
-    await ObjectLoader.load(resources, ["Font"], this.xref);
 
-    const fontRes = resources.get("Font");
+    let fontRes = resources.get("Font");
     if (!(fontRes instanceof Dict)) {
-      return;
+      fontRes = Dict.empty;
     }
 
     const options = Object.assign(
@@ -1470,6 +1490,9 @@ class PDFDocument {
       return;
     }
 
+    const { getXfaFontDict, getXfaFontName } = await import(
+      /* webpackChunkName: "xfa" */ "./xfa/factory.js"
+    );
     options.ignoreErrors = true;
     promises.length = 0;
     pdfFonts.length = 0;
@@ -1782,7 +1805,6 @@ class PDFDocument {
 
     try {
       await Promise.all([
-        pdfManager.ensureDoc("xfaFactory"),
         pdfManager.ensureDoc("linearization"),
         pdfManager.ensureCatalog("numPages"),
       ]);
@@ -1850,6 +1872,7 @@ class PDFDocument {
   }
 
   async cleanup(manuallyTriggered = false) {
+    WasmImage.cleanup(this.pdfManager.binaryDataContext);
     return this.catalog
       ? this.catalog.cleanup(manuallyTriggered)
       : clearGlobalCaches();

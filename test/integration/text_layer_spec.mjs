@@ -30,6 +30,7 @@ import {
   getRect,
   getSelector,
   getSpanRectFromText,
+  getTextLayerFonts,
   kbSelectAll,
   loadAndWait,
   scrollIntoView,
@@ -95,22 +96,7 @@ describe("Text layer", () => {
       pages = await loadAndWait(
         "tracemonkey.pdf",
         ".textLayer .endOfContent",
-        100,
-        {
-          postPageSetup: async page => {
-            await page.evaluate(() => {
-              const style = document.createElement("style");
-              style.textContent = `
-                body,
-                #mainContainer {
-                  letter-spacing: 5px;
-                  word-spacing: 5px;
-                }
-              `;
-              document.documentElement.append(style);
-            });
-          },
-        }
+        100
       );
     });
 
@@ -124,20 +110,30 @@ describe("Text layer", () => {
           const spacing = await page.evaluate(() => {
             const textLayer = document.querySelector(".textLayer");
             const span = textLayer.querySelector("span");
-            const textLayerStyle = getComputedStyle(textLayer);
-            const spanStyle = getComputedStyle(span);
+            const getSpanSpacing = () => {
+              const { letterSpacing, wordSpacing } = getComputedStyle(span);
+              return [letterSpacing, wordSpacing];
+            };
+            const before = getSpanSpacing();
+            for (const element of [
+              document.body,
+              document.getElementById("mainContainer"),
+            ]) {
+              element.style.letterSpacing = "5px";
+              element.style.wordSpacing = "5px";
+            }
+            const { letterSpacing, wordSpacing } = getComputedStyle(textLayer);
             return {
-              textLayerLetterSpacing: textLayerStyle.letterSpacing,
-              textLayerWordSpacing: textLayerStyle.wordSpacing,
-              spanLetterSpacing: spanStyle.letterSpacing,
-              spanWordSpacing: spanStyle.wordSpacing,
+              letterSpacing,
+              wordSpacing,
+              before,
+              after: getSpanSpacing(),
             };
           });
 
-          expect(spacing.textLayerLetterSpacing).toEqual("normal");
-          expect(spacing.spanLetterSpacing).toEqual("normal");
-          expect(["0px", "normal"]).toContain(spacing.textLayerWordSpacing);
-          expect(["0px", "normal"]).toContain(spacing.spanWordSpacing);
+          expect(spacing.letterSpacing).toEqual("normal");
+          expect(["0px", "normal"]).toContain(spacing.wordSpacing);
+          expect(spacing.after).toEqual(spacing.before);
         })
       );
     });
@@ -789,7 +785,7 @@ describe("Text layer", () => {
                 .withContext(`In ${browserName}`)
                 .toHaveRoughlySelected(
                   "rs as the railway projects under\n" +
-                    "development enter the construction phase (estimated a"
+                    "development enter the construction phase (estimated "
                 );
             })
           );
@@ -1602,6 +1598,115 @@ describe("Text layer", () => {
           expect(count).toBe(6);
         })
       );
+    });
+  });
+
+  describe("with the text layer fonts", () => {
+    let pages;
+
+    const load = async (debugTextLayerFonts = false) => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        `.page[data-page-number = "1"] .endOfContent`,
+        undefined,
+        undefined,
+        debugTextLayerFonts ? { textLayer: "visible" } : undefined
+      );
+    };
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    const checkFonts = async debug => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const { color, fontFamily, hasTextLayerFonts } = await page.evaluate(
+            () => {
+              const span = [
+                ...document.querySelectorAll(
+                  `.page[data-page-number = "1"] .textLayer span`
+                ),
+              ].find(({ textContent }) => textContent === "Andreas Gal");
+              const style = getComputedStyle(span);
+              return {
+                color: style.color,
+                fontFamily: style.fontFamily,
+                hasTextLayerFonts: span
+                  .closest(".textLayer")
+                  .classList.contains("textLayerFonts"),
+              };
+            }
+          );
+          expect(color)
+            .withContext(browserName)
+            .toEqual(debug ? "rgb(0, 255, 255)" : "rgba(0, 0, 0, 0)");
+          expect(/^"?g_d\d+_tf\d+"?$/.test(fontFamily))
+            .withContext(`${browserName}: ${fontFamily}`)
+            .toBeTrue();
+          expect(hasTextLayerFonts).withContext(browserName).toBeTrue();
+        })
+      );
+    };
+
+    describe("by default", () => {
+      beforeEach(() => load());
+
+      it("must use the text layer fonts", async () => {
+        await checkFonts(false);
+      });
+    });
+
+    describe("with glyph boxes enabled", () => {
+      beforeEach(() => load(true));
+
+      it("must use the text layer fonts with the glyph boxes", async () => {
+        await checkFonts(true);
+      });
+    });
+
+    describe("when the pages are destroyed", () => {
+      beforeEach(() => load());
+
+      it("must unload the fonts of the pages removed from the cache", async () => {
+        await Promise.all(
+          pages.map(async ([browserName, page]) => {
+            const pagesCount = await page.evaluate(
+              () => window.PDFViewerApplication.pagesCount
+            );
+            for (let i = 2; i <= pagesCount; i++) {
+              await page.evaluate(n => {
+                window.PDFViewerApplication.page = n;
+              }, i);
+              await page.waitForSelector(
+                `.page[data-page-number = "${i}"] .textLayer .endOfContent`
+              );
+            }
+            // The first pages aren't in the cache anymore.
+            expect(await page.$(`.page[data-page-number = "1"] .textLayer`))
+              .withContext(browserName)
+              .toBeNull();
+
+            const { loaded, used } = await getTextLayerFonts(page);
+            expect(used.length).withContext(browserName).toBeGreaterThan(0);
+            expect(loaded).withContext(browserName).toEqual(used);
+          })
+        );
+      });
+
+      it("must unload the fonts when the document is closed", async () => {
+        await Promise.all(
+          pages.map(async ([browserName, page]) => {
+            const { loaded } = await getTextLayerFonts(page);
+            expect(loaded.length).withContext(browserName).toBeGreaterThan(0);
+
+            await page.evaluate(() => window.PDFViewerApplication.close());
+            expect((await getTextLayerFonts(page)).loaded)
+              .withContext(browserName)
+              .toEqual([]);
+          })
+        );
+      });
     });
   });
 });

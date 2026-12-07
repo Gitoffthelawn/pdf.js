@@ -30,6 +30,7 @@
 /** @typedef {import("./l10n.js").L10n} L10n */
 
 import {
+  AbortException,
   AnnotationEditorType,
   AnnotationEditorUIManager,
   AnnotationMode,
@@ -153,8 +154,6 @@ function isValidAnnotationEditorMode(mode) {
  *   The default value is `true`.
  * @property {boolean} [enableAutoLinking] - Enable creation of hyperlinks from
  *   text that look like URLs. The default value is `true`.
- * @property {number} [minDurationToUpdateCanvas] - Minimum duration to wait
- *   before updating the canvas. The default value is `500`.
  */
 
 class PDFPageViewBuffer {
@@ -260,8 +259,6 @@ class PDFViewer {
   #abortSignal = null;
 
   #eventAC = null;
-
-  #minDurationToUpdateCanvas = 0;
 
   #mlManager = null;
 
@@ -379,7 +376,6 @@ class PDFViewer {
     this.#mlManager = options.mlManager || null;
     this.#supportsPinchToZoom = options.supportsPinchToZoom !== false;
     this.#enableAutoLinking = options.enableAutoLinking !== false;
-    this.#minDurationToUpdateCanvas = options.minDurationToUpdateCanvas ?? 500;
 
     this.renderingQueue = options.renderingQueue;
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("GENERIC")) {
@@ -818,8 +814,8 @@ class PDFViewer {
       }
       buffer.length = 0;
       const page = await this.pdfDocument.getPage(pageNum);
-      // By default getTextContent pass disableNormalization equals to false
-      // which is fine because we want a normalized string.
+      // By default the text is normalized, which is fine because we want a
+      // normalized string.
       const { items } = await page.getTextContent();
       for (const item of items) {
         if (item.str) {
@@ -906,6 +902,10 @@ class PDFViewer {
   setDocument(pdfDocument) {
     if (this.pdfDocument) {
       this.eventBus.dispatch("pagesdestroy", { source: this });
+
+      // Ensure that `pagesPromise` doesn't remain pending forever, if the
+      // document was closed before all pages were loaded.
+      this._pagesCapability.reject(new AbortException("Document was closed."));
 
       this._cancelRendering();
       this._resetView();
@@ -1027,6 +1027,10 @@ class PDFViewer {
               // GeckoView's toolbar sticks out of the editor.
               typeof PDFJSDev === "undefined"
                 ? window.isGECKOVIEW
+                : PDFJSDev.test("GECKOVIEW"),
+              // GeckoView needs unselected signatures as buttons for TalkBack.
+              typeof PDFJSDev === "undefined"
+                ? window.isGECKOVIEW
                 : PDFJSDev.test("GECKOVIEW")
             );
             eventBus.dispatch("annotationeditoruimanager", {
@@ -1105,7 +1109,6 @@ class PDFViewer {
             l10n: this.l10n,
             layerProperties: this._layerProperties,
             enableAutoLinking: this.#enableAutoLinking,
-            minDurationToUpdateCanvas: this.#minDurationToUpdateCanvas,
             commentManager: this.#commentManager,
             abortSignal: this.#abortSignal,
           });
@@ -1183,6 +1186,10 @@ class PDFViewer {
                 }
               },
               reason => {
+                if (pdfDocument !== this.pdfDocument) {
+                  return; // The document was closed while loading the page.
+                }
+
                 console.error(
                   `Unable to get page ${pageNum} to initialize viewer`,
                   reason
@@ -1195,6 +1202,10 @@ class PDFViewer {
 
             if (pageNum % PagesCountLimit.PAUSE_EAGER_PAGE_INIT === 0) {
               await promise;
+
+              if (pdfDocument !== this.pdfDocument) {
+                break; // The document was closed, stop fetching more pages.
+              }
             }
           }
         });
@@ -1218,6 +1229,10 @@ class PDFViewer {
         }
       })
       .catch(reason => {
+        if (pdfDocument !== this.pdfDocument) {
+          return; // The document was closed while the first page loaded.
+        }
+
         console.error("Unable to initialize viewer", reason);
 
         this._pagesCapability.reject(reason);
@@ -1550,23 +1565,6 @@ class PDFViewer {
     this.#staleLocation = true;
   }
 
-  /**
-   * Recompute `this._location` when a panning invalidated it.
-   *
-   * It's normally refreshed on an animation frame, hence panning several times
-   * in a row, e.g. once per touch move, leaves it behind: restoring the
-   * position from it would then undo those pannings.
-   */
-  #refreshLocation() {
-    if (!this.#staleLocation) {
-      return;
-    }
-    const { first } = this._getVisiblePages();
-    if (first) {
-      this._updateLocation(first);
-    }
-  }
-
   #setScaleUpdatePages(
     newScale,
     newValue,
@@ -1596,6 +1594,14 @@ class PDFViewer {
     }
     this.clearSelection();
 
+    if (!noScroll && this.#staleLocation) {
+      // Capture any panning since the last update before resizing the pages.
+      const { first } = this._getVisiblePages();
+      if (first) {
+        this._updateLocation(first);
+      }
+    }
+
     this.viewer.style.setProperty(
       "--scale-factor",
       newScale * PixelsPerInch.PDF_TO_CSS_UNITS
@@ -1618,8 +1624,6 @@ class PDFViewer {
     this._currentScale = newScale;
 
     if (!noScroll) {
-      this.#refreshLocation();
-
       let page = this._currentPageNumber,
         dest;
       if (
@@ -2111,6 +2115,10 @@ class PDFViewer {
     for (const pageView of this._pages) {
       pageView.cancelRendering();
     }
+    // The deleted pages, kept until the deletion can't be undone anymore.
+    for (const pageView of this.#savedPageViews ?? []) {
+      pageView.cancelRendering();
+    }
   }
 
   /**
@@ -2121,13 +2129,17 @@ class PDFViewer {
     if (pageView.pdfPage) {
       return pageView.pdfPage;
     }
+    const { pdfDocument } = this;
     try {
-      const pdfPage = await this.pdfDocument.getPage(pageView.id);
+      const pdfPage = await pdfDocument.getPage(pageView.id);
       if (!pageView.pdfPage) {
         pageView.setPdfPage(pdfPage);
       }
       return pdfPage;
     } catch (reason) {
+      if (pdfDocument !== this.pdfDocument) {
+        return null; // The document was closed while the page was loading.
+      }
       console.error("Unable to get page for page view", reason);
       return null; // Page error -- there is nothing that can be done.
     }
@@ -2177,8 +2189,10 @@ class PDFViewer {
     );
 
     if (pageView) {
-      this.#ensurePdfPageLoaded(pageView).then(() => {
-        this.renderingQueue.renderView(pageView);
+      this.#ensurePdfPageLoaded(pageView).then(pdfPage => {
+        if (pdfPage !== null) {
+          this.renderingQueue.renderView(pageView);
+        }
       });
       return true;
     }

@@ -667,6 +667,28 @@ describe("annotation", function () {
       expect(data.replyType).toBeUndefined();
     });
 
+    it("should convert XHTML rich text in a markup annotation", async function () {
+      const richTextDict = new Dict();
+      richTextDict.set("Subtype", Name.get("Text"));
+      richTextDict.set(
+        "RC",
+        '<body xmlns="http://www.w3.org/1999/xhtml"><p><b>Rich text</b></p></body>'
+      );
+      const xref = new XRefMock([{ ref, data: richTextDict }]);
+      const { data } = await AnnotationFactory.create(
+        xref,
+        ref,
+        annotationGlobalsMock,
+        idFactoryMock
+      );
+
+      expect(data.richText.str).toEqual("Rich text");
+      expect(data.richText.html.attributes.dir).toEqual("auto");
+      expect(data.richText.html.children[0].children[0]).toEqual(
+        jasmine.objectContaining({ name: "b", value: "Rich text" })
+      );
+    });
+
     it("should parse IRT and set default RT when not defined", async function () {
       const annotationRef = Ref.get(819, 0);
       const annotationDict = new Dict();
@@ -1641,8 +1663,6 @@ describe("annotation", function () {
     });
 
     it("should handle unknown text alignment, maximum length and flags", async function () {
-      textWidgetDict.set("DV", "foo");
-
       const textWidgetRef = Ref.get(124, 0);
       const xref = new XRefMock([{ ref: textWidgetRef, data: textWidgetDict }]);
 
@@ -1659,7 +1679,45 @@ describe("annotation", function () {
       expect(data.hidden).toBeFalse();
       expect(data.multiLine).toBeFalse();
       expect(data.comb).toBeFalse();
-      expect(data.defaultFieldValue).toEqual("foo");
+    });
+
+    it("should keep the current and default text values separate (issue 22602)", async function () {
+      const parent = new Dict();
+      parent.set("FT", textWidgetDict.get("FT"));
+      parent.set("DV", "default");
+      textWidgetDict.delete("FT");
+      textWidgetDict.set("Parent", parent);
+
+      const acroForm = new Dict();
+      acroForm.set("NeedAppearances", true);
+      const annotationGlobals = { ...annotationGlobalsMock, acroForm };
+      const xref = new XRefMock([helvRefObj]);
+      const evaluator = partialEvaluator.clone();
+      evaluator.xref = xref;
+      const task = new WorkerTask("test text field values");
+
+      for (const value of [undefined, "", "saved"]) {
+        if (value !== undefined) {
+          parent.set("V", value);
+        }
+        const annotation = await AnnotationFactory.create(
+          xref,
+          textWidgetDict,
+          annotationGlobals,
+          idFactoryMock
+        );
+        const field = annotation.getFieldObject();
+        expect(field.value).toBe(value ?? "");
+        expect(field.defaultValue).toBe("default");
+
+        const { opList } = await annotation.getOperatorList(
+          evaluator,
+          task,
+          RenderingIntentFlag.DISPLAY
+        );
+        expect(opList.fnArray).toContain(OPS.beginAnnotation);
+        expect(opList.fnArray.includes(OPS.showText)).toBe(Boolean(value));
+      }
     });
 
     it("should not set invalid text alignment, maximum length and flags", async function () {
@@ -2897,6 +2955,65 @@ describe("annotation", function () {
           `/Tx BMC q BT /Goth 5 Tf 1 0 0 1 0 0 Tm 2 3.38 Td (${utf16String}) Tj ` +
           "ET Q EMC\nendstream\nendobj\n"
       );
+    });
+
+    it("should use the field value as text content when only whitespace differs", async function () {
+      const textWidgetRef = Ref.get(271, 0);
+      const resourcesDict = textWidgetDict.get("DR");
+      const appearanceDict = new Dict();
+      appearanceDict.set("Resources", resourcesDict);
+      const appearanceStatesDict = new Dict();
+      textWidgetDict.set("AP", appearanceStatesDict);
+      const xref = (partialEvaluator.xref = new XRefMock([
+        { ref: textWidgetRef, data: textWidgetDict },
+        helvRefObj,
+      ]));
+      resourcesDict.assignXref(xref);
+
+      const getTextContent = async (content, value) => {
+        appearanceStatesDict.set(
+          "N",
+          new StringStream(content, appearanceDict)
+        );
+        textWidgetDict.set("V", value);
+        const annotation = await AnnotationFactory.create(
+          xref,
+          textWidgetRef,
+          annotationGlobalsMock,
+          idFactoryMock
+        );
+        await annotation.extractTextContent(
+          partialEvaluator,
+          new WorkerTask("test text widget text content"),
+          [-Infinity, -Infinity, Infinity, Infinity]
+        );
+        return annotation.data.textContent;
+      };
+
+      const twoLines = "BT /Helv 5 Tf 5 TL 2 5 Td (First) Tj T* (Last) Tj ET";
+      expect(await getTextContent(twoLines, "First\n\nLast")).toEqual([
+        "First",
+        "",
+        "Last",
+      ]);
+      expect(await getTextContent(twoLines, " First \n\t\nLast\n")).toEqual([
+        " First ",
+        "\t",
+        "Last",
+        "",
+      ]);
+      expect(await getTextContent(twoLines, "FirstLast")).toEqual([
+        "First",
+        "Last",
+      ]);
+
+      // Leading whitespace in the appearance must be in the value too.
+      const leadingSpace = "BT /Helv 5 Tf 2 5 Td ( First) Tj ET";
+      expect(await getTextContent(leadingSpace, "First")).toEqual([" First"]);
+      expect(await getTextContent(leadingSpace, "\nFirst")).toEqual([
+        "",
+        "First",
+      ]);
     });
   });
 
@@ -6208,6 +6325,73 @@ describe("annotation", function () {
   });
 
   describe("FreeTextAnnotation", () => {
+    const oldAppearance = new StringStream("q Q");
+
+    // Returns the normal appearance of the updated annotation.
+    async function updateFreeText(
+      appearanceChanged,
+      {
+        appearance = oldAppearance,
+        value = "Hello",
+        xref = new XRefMock(),
+      } = {}
+    ) {
+      partialEvaluator.xref = xref;
+      const oldAnnotation = new Dict(xref);
+      if (appearance) {
+        const appearanceDict = new Dict(xref);
+        appearanceDict.set("N", appearance);
+        oldAnnotation.set("AP", appearanceDict);
+      }
+      const ref = Ref.get(7, 0);
+      const changes = new RefMap();
+      await AnnotationFactory.saveNewAnnotations(
+        partialEvaluator,
+        xref,
+        new WorkerTask("update FreeText"),
+        [
+          {
+            annotationType: AnnotationEditorType.FREETEXT,
+            ref,
+            oldAnnotation,
+            appearanceChanged,
+            rect: [20, 34, 64, 78],
+            rotation: 0,
+            fontSize: 10,
+            color: [0, 0, 0],
+            value,
+          },
+        ],
+        null,
+        changes
+      );
+      return changes.get(ref).data.get("AP")?.getRaw("N");
+    }
+
+    it("reuses the existing appearance when moving FreeText", async () => {
+      const loadFont = spyOn(partialEvaluator, "loadFont").and.callThrough();
+      expect(await updateFreeText(false)).toBe(oldAppearance);
+      expect(loadFont).not.toHaveBeenCalled();
+    });
+
+    it("generates an appearance when moving FreeText without one", async () => {
+      expect(await updateFreeText(false, { appearance: null })).toBeInstanceOf(
+        Ref
+      );
+    });
+
+    it("generates an appearance when the old FreeText appearance is unreadable", async () => {
+      const xref = new XRefMock();
+      spyOn(xref, "fetch").and.throwError("Unreadable appearance");
+      expect(
+        await updateFreeText(false, { appearance: Ref.get(8, 0), xref })
+      ).toBeInstanceOf(Ref);
+    });
+
+    it("drops a stale FreeText appearance when the edited text cannot be rendered", async () => {
+      expect(await updateFreeText(true, { value: "한글" })).toBeUndefined();
+    });
+
     it("should create a new FreeText annotation", async () => {
       const xref = (partialEvaluator.xref = new XRefMock());
       const task = new WorkerTask("test FreeText creation");
@@ -6231,35 +6415,36 @@ describe("annotation", function () {
       );
       const data = await writeChanges(changes, xref);
 
-      const base = data[1].data.replace(/\(D:\d+\)/, "(date)");
+      const base = data[0].data.replace(/\(D:\d+\)/, "(date)");
       expect(base).toEqual(
-        "2 0 obj\n" +
+        "1 0 obj\n" +
           "<< /Type /Annot /Subtype /FreeText /CreationDate (date) " +
           "/Rect [12 34 56 78] /DA (/Helv 10 Tf 0 g) /Contents (Hello PDF.js World!) " +
           "/F 4 /Border [0 0 0] /Rotate 0 /AP << /N 3 0 R>>>>\n" +
           "endobj\n"
       );
 
-      const font = data[0].data;
+      const font = data[1].data;
       expect(font).toEqual(
-        "1 0 obj\n" +
+        "2 0 obj\n" +
           "<< /BaseFont /Helvetica /Type /Font /Subtype /Type1 /Encoding " +
           "/WinAnsiEncoding>>\n" +
           "endobj\n"
       );
 
       const appearance = data[2].data;
+      // The Helvetica metrics scale the text to fit the annotation width.
       expect(appearance).toEqual(
         "3 0 obj\n" +
           "<< /FormType 1 /Subtype /Form /Type /XObject /BBox [12 34 56 78] " +
-          "/Resources << /Font << /Helv 1 0 R>>>> /Matrix [1 0 0 1 -12 -34] " +
-          "/Length 98>> stream\n" +
+          "/Resources << /Font << /Helv 2 0 R>>>> /Matrix [1 0 0 1 -12 -34] " +
+          "/Length 100>> stream\n" +
           "q\n" +
           "1 0 0 1 0 0 cm\n" +
           "12 34 44 44 re W n\n" +
           "BT\n" +
           "0 g\n" +
-          "0 Tc /Helv 10 Tf\n" +
+          "0 Tc /Helv 5.04 Tf\n" +
           "12 68 Td (Hello PDF.js World!) Tj\n" +
           "ET\n" +
           "Q\n" +
@@ -6394,6 +6579,52 @@ describe("annotation", function () {
         "Hello PDF.js",
         "World !",
       ]);
+    });
+
+    it("should keep an empty line of a FreeText annotation (leading = font size)", async function () {
+      const helvDict = new Dict();
+      helvDict.set("BaseFont", Name.get("Helvetica"));
+      helvDict.set("Type", Name.get("Font"));
+      helvDict.set("Subtype", Name.get("Type1"));
+      const fontDict = new Dict();
+      fontDict.set("Helv", helvDict);
+      const resourcesDict = new Dict();
+      resourcesDict.set("Font", fontDict);
+
+      const appearanceDict = new Dict();
+      appearanceDict.set("Resources", resourcesDict);
+      const appearanceStatesDict = new Dict();
+      appearanceStatesDict.set(
+        "N",
+        new StringStream(
+          "BT /Helv 10 Tf 10 TL 2 40 Td (First) Tj T* () Tj T* (Last) Tj ET",
+          appearanceDict
+        )
+      );
+      const freeTextDict = new Dict();
+      freeTextDict.set("Type", Name.get("Annot"));
+      freeTextDict.set("Subtype", Name.get("FreeText"));
+      freeTextDict.set("Rect", [0, 0, 50, 50]);
+      freeTextDict.set("AP", appearanceStatesDict);
+
+      const freeTextRef = Ref.get(143, 0);
+      const xref = (partialEvaluator.xref = new XRefMock([
+        { ref: freeTextRef, data: freeTextDict },
+      ]));
+      resourcesDict.assignXref(xref);
+      const annotation = await AnnotationFactory.create(
+        xref,
+        freeTextRef,
+        annotationGlobalsMock,
+        idFactoryMock
+      );
+      await annotation.extractTextContent(
+        partialEvaluator,
+        new WorkerTask("test FreeText empty line"),
+        [-Infinity, -Infinity, Infinity, Infinity]
+      );
+
+      expect(annotation.data.textContent).toEqual(["First", "", "Last"]);
     });
   });
 

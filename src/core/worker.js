@@ -33,10 +33,6 @@ import { LocalPdfManager, NetworkPdfManager } from "./pdf_manager.js";
 import { MessageHandler, wrapReason } from "../shared/message_handler.js";
 import { AnnotationFactory } from "./annotation.js";
 import { clearGlobalCaches } from "./cleanup_helper.js";
-import { finalizeFlattening } from "./flattener.js";
-import { importPrintedAppearances } from "./editor/print_appearances.js";
-import { incrementalUpdate } from "./writer.js";
-import { PDFEditor } from "./editor/pdf_editor.js";
 import { PDFWorkerStream } from "./worker_stream.js";
 import { stringToPDFString } from "./string_utils.js";
 import { StructTreeRoot } from "./struct_tree.js";
@@ -581,7 +577,13 @@ class WorkerMessageHandler {
 
     handler.on(
       "ExtractPages",
-      async function ({ pageInfos, annotationStorage }) {
+      async function ({
+        pageInfos,
+        annotationStorage,
+        printToPDFId,
+        flatten,
+        intent,
+      }) {
         if (!pageInfos) {
           warn("extractPages: nothing to extract.");
           return null;
@@ -655,17 +657,40 @@ class WorkerMessageHandler {
         }
         let task;
         try {
+          const { PDFEditor } = await import(
+            /* webpackChunkName: "editor" */ "./editor/pdf_editor.js"
+          );
           const pdfEditor = new PDFEditor();
           task = new WorkerTask(`ExtractPages: ${pageInfos.length} page(s)`);
           startWorkerTask(task);
 
-          return await pdfEditor.extractPages(
+          const generateAnnotationAppearances =
+            (typeof PDFJSDev === "undefined" ||
+              PDFJSDev.test("TESTING || MOZCENTRAL")) &&
+            printToPDFId
+              ? generateAppearances.bind(null, printToPDFId)
+              : null;
+          const data = await pdfEditor.extractPages(
             pageInfos,
             annotationStorage,
             pdfManager.pdfDocument,
             handler,
-            task
+            task,
+            generateAnnotationAppearances
           );
+          if (!data || !flatten) {
+            return data;
+          }
+          // Remap pending form edits to the extracted annotations.
+          return await flattenData({
+            data,
+            password: pdfEditor.password,
+            annotationStorage:
+              pdfEditor.getCopiedAnnotationStorage(annotationStorage),
+            flatten,
+            intent,
+            task,
+          });
         } catch (reason) {
           warn(`extractPages: "${reason}".`);
           return null;
@@ -680,6 +705,63 @@ class WorkerMessageHandler {
       }
     );
 
+    let savedDocumentId = 0;
+
+    // Flatten the PDF produced by extractPages.
+    async function flattenData({
+      data,
+      password,
+      annotationStorage,
+      flatten,
+      intent,
+      task,
+    }) {
+      const managers = [];
+      const load = async source => {
+        const manager = new LocalPdfManager({
+          source,
+          docId: `${docId}_saved_${savedDocumentId++}`,
+          handler,
+          password,
+          evaluatorOptions: { ...pdfManager.evaluatorOptions },
+        });
+        managers.push(manager);
+        await manager.requestLoadedStream();
+        await manager.initDocument(false);
+        return manager;
+      };
+      try {
+        let manager = await load(data);
+        const flattenedData = await saveDocument(manager, {
+          isPureXfa: false,
+          numPages: await manager.ensureDoc("numPages"),
+          annotationStorage,
+          filename: null,
+          flatten,
+          intent,
+        });
+        if (flattenedData === data) {
+          return data;
+        }
+        // Rebuild the PDF to discard the unflattened incremental revision.
+        manager = await load(flattenedData);
+        const { PDFEditor } = await import(
+          /* webpackChunkName: "editor" */ "./editor/pdf_editor.js"
+        );
+        return await new PDFEditor().extractPages(
+          [{ document: manager.pdfDocument }],
+          null,
+          manager.pdfDocument,
+          handler,
+          task
+        );
+      } finally {
+        for (const manager of managers) {
+          manager.terminate(new AbortException("ExtractPages was finished."));
+        }
+      }
+    }
+
     // Returns the AcroForm dictionary to write, unless it's removed.
     async function flattenDocument({
       manager,
@@ -693,17 +775,27 @@ class WorkerMessageHandler {
       flattenForms,
       intent,
     }) {
+      const { finalizeFlattening, StructTreeFlattener } = await import(
+        /* webpackChunkName: "flatten" */ "./flattener.js"
+      );
+      const structTree = StructTreeFlattener.create({
+        catalogRef,
+        changes,
+        xref,
+      });
       const promises = [];
       for (let pageIndex = 0; pageIndex < numPages; pageIndex++) {
         promises.push(
           runPageTask(manager, pageIndex, "Flatten", async (page, task) => {
             try {
-              return await page.flattenAnnotations(handler, task, {
+              const result = await page.flattenAnnotations(handler, task, {
                 annotationStorage,
                 changes,
                 flattenForms,
                 intent,
+                structTree,
               });
+              return { ...result, pageRef: page.ref };
             } catch (reason) {
               // Continue saving and retain the form if flattening fails.
               warn(
@@ -717,6 +809,7 @@ class WorkerMessageHandler {
       const results = await Promise.all(promises);
       return finalizeFlattening({
         results,
+        structTree,
         manager,
         acroForm,
         acroFormRef,
@@ -728,29 +821,38 @@ class WorkerMessageHandler {
     }
 
     // Import platform-rendered appearances before saving annotations.
-    async function generateAppearances({ annotationStorage, changes, xref }) {
-      const entries = [];
-      for (const [key, value] of annotationStorage) {
-        const entry = AnnotationFactory.getPrintData(value);
-        if (entry) {
-          entries.push({ key, ...entry });
-        }
-      }
-      if (entries.length === 0) {
-        return;
-      }
-
+    async function generateAppearances(printToPDFId, annotations, xref) {
       try {
-        // One PDF permits resources to be shared across pages.
-        // Only the print data crosses to the main thread: `key` and `matrix`
-        // are consumed here when the generated appearances are imported.
-        const buffer = await handler.sendWithPromise(
-          "PrintToPDF",
-          entries.map(({ data }) => ({ data }))
-        );
-        if (!buffer) {
-          return;
+        const entries = [];
+        for (const annotation of annotations) {
+          if (annotation?.deleted) {
+            continue;
+          }
+          const entry = await pdfManager.ensure(
+            AnnotationFactory,
+            "getPrintData",
+            [annotation, pdfManager.pdfDocument.xref]
+          );
+          if (entry) {
+            entries.push({ annotation, ...entry });
+          }
         }
+        if (entries.length === 0) {
+          return null;
+        }
+
+        // One PDF lets the appearances share fonts and other resources.
+        const buffer = await handler.sendWithPromise("PrintToPDF", {
+          id: printToPDFId,
+          entries: entries.map(({ data }) => ({ data })),
+        });
+        if (!buffer) {
+          return null;
+        }
+        const { importPrintedAppearances } = await import(
+          /* webpackChunkName: "print-appearances" */ "./editor/print_appearances.js"
+        );
+        const changes = new RefMap();
         const appearances = await importPrintedAppearances({
           buffer,
           changes,
@@ -761,11 +863,13 @@ class WorkerMessageHandler {
           handler,
           xref,
         });
-        for (const [key, ref] of appearances) {
-          annotationStorage.get(key).appearanceRef = ref;
+        for (const [annotation, ref] of appearances) {
+          annotation.appearanceRef = ref;
         }
+        return changes;
       } catch (reason) {
         warn(`generateAppearances: "${reason}".`);
+        return null;
       }
     }
 
@@ -775,7 +879,7 @@ class WorkerMessageHandler {
         isPureXfa,
         numPages,
         annotationStorage,
-        supportsPrintToPDF,
+        printToPDFId,
         filename,
         flatten,
         intent,
@@ -792,7 +896,6 @@ class WorkerMessageHandler {
         manager.ensureDoc("xref"),
         manager.ensureCatalog("structTreeRoot"),
       ];
-      const changes = new RefMap();
       const promises = [];
 
       const newAnnotationsByPage = !isPureXfa
@@ -801,20 +904,26 @@ class WorkerMessageHandler {
       const [stream, acroForm, acroFormRef, startXRef, xref, _structTreeRoot] =
         await Promise.all(globalPromises);
 
+      let changes;
       if (
         (typeof PDFJSDev === "undefined" ||
           PDFJSDev.test("TESTING || MOZCENTRAL")) &&
         !isPureXfa &&
-        supportsPrintToPDF &&
-        annotationStorage
+        printToPDFId
       ) {
-        await generateAppearances({ annotationStorage, changes, xref });
+        changes = await generateAppearances(
+          printToPDFId,
+          annotationStorage.values(),
+          xref
+        );
       }
+      changes ||= new RefMap();
 
       const catalogRef = xref.trailer.getRaw("Root") || null;
       let structTreeRoot;
 
       if (newAnnotationsByPage) {
+        // Create annotation tags before flattening updates their references.
         if (!_structTreeRoot) {
           if (
             await StructTreeRoot.canCreateStructureTree({
@@ -919,6 +1028,9 @@ class WorkerMessageHandler {
         return stream.bytes;
       }
 
+      const { incrementalUpdate } = await import(
+        /* webpackChunkName: "writer" */ "./writer.js"
+      );
       const hasAcroForm = keptAcroForm instanceof Dict;
       const needAppearances =
         acroFormRef &&
@@ -1039,21 +1151,17 @@ class WorkerMessageHandler {
 
     handler.on(
       "GetTextContent",
-      function (
-        { pageId, pageIndex, includeMarkedContent, disableNormalization },
-        sink
-      ) {
+      function ({ pageId, pageIndex, ...params }, sink) {
         pdfManager.getPage(pageId).then(function (page) {
           const task = new WorkerTask("GetTextContent: page " + pageIndex);
           startWorkerTask(task);
 
           page
             .extractTextContent({
+              ...params,
               handler,
               task,
               sink,
-              includeMarkedContent,
-              disableNormalization,
             })
             .then(
               () => {
@@ -1079,7 +1187,7 @@ class WorkerMessageHandler {
     });
 
     handler.on("FontFallback", function ({ id }) {
-      return pdfManager.fontFallback(id, handler);
+      return pdfManager.ensureDoc("fontFallback", [id, handler]);
     });
 
     if (

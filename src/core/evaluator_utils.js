@@ -16,28 +16,6 @@
 import { Dict, Name, Ref } from "./primitives.js";
 import { FormatError, warn } from "../shared/util.js";
 
-function textSinkWrapper(sink) {
-  const TEXT_CONTENT_CHUNK_SIZE = 100; // Same as in `src/display/api.js`.
-  const resolved = sink ? null : Promise.resolve();
-
-  return {
-    enqueueInvoked: false,
-
-    enqueue(chunk, size) {
-      this.enqueueInvoked = true;
-      sink?.enqueue(chunk, size);
-    },
-
-    get desiredSize() {
-      return sink?.desiredSize ?? TEXT_CONTENT_CHUNK_SIZE;
-    },
-
-    get ready() {
-      return sink?.ready ?? resolved;
-    },
-  };
-}
-
 function _parseVisibilityExpression(
   xref,
   array,
@@ -80,14 +58,17 @@ function _parseVisibilityExpression(
   }
 }
 
-function parseMarkedContentProps(xref, contentProperties, resources) {
-  let optionalContent;
-  if (contentProperties instanceof Name) {
+function getMarkedContentProps(props, resources) {
+  if (props instanceof Name) {
     const properties = resources.get("Properties");
-    optionalContent = properties.get(contentProperties.name);
-  } else if (contentProperties instanceof Dict) {
-    optionalContent = contentProperties;
-  } else {
+    props = properties instanceof Dict ? properties.get(props.name) : null;
+  }
+  return props instanceof Dict ? props : null;
+}
+
+function parseMarkedContentProps(xref, contentProperties, resources) {
+  const optionalContent = getMarkedContentProps(contentProperties, resources);
+  if (!optionalContent) {
     throw new FormatError("Optional content properties malformed.");
   }
 
@@ -142,4 +123,4 @@ function parseMarkedContentProps(xref, contentProperties, resources) {
   return null;
 }
 
-export { parseMarkedContentProps, textSinkWrapper };
+export { getMarkedContentProps, parseMarkedContentProps };

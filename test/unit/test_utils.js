@@ -24,10 +24,14 @@ import { Page, PDFDocument } from "../../src/core/document.js";
 import { decodeBrotli } from "../../src/core/wasm_loader.js";
 import { DOMBinaryDataFactory } from "../../src/display/binary_data_factory.js";
 import { fetchData as fetchDataDOM } from "../../src/display/dom_utils.js";
+import { ImageResizer } from "../../src/core/image_resizer.js";
+import { stringToUTF16HexString } from "../../src/core/string_utils.js";
 
 const TEST_PDFS_PATH = isNodeJS ? "./test/pdfs/" : "../pdfs/";
 
 const CMAP_URL = isNodeJS ? "./external/bcmaps/" : "../../external/bcmaps/";
+
+const ICC_URL = isNodeJS ? "./external/iccs/" : "../../external/iccs/";
 
 const STANDARD_FONT_DATA_URL = isNodeJS
   ? "./external/hellbox/"
@@ -95,6 +99,76 @@ function assemblePdf(objects, trailerEntries = "") {
   return stringToBytes(pdf);
 }
 
+function streamObject(data, entries = "") {
+  return `<< /Length ${data.length} ${entries} >>\nstream\n${data}\nendstream`;
+}
+
+function buildSinglePagePdf(entries = "/MediaBox [0 0 100 100]", objects = []) {
+  return assemblePdf([
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R ${entries} >>\nendobj\n`,
+    ...objects.map((object, i) => `${i + 4} 0 obj\n${object}\nendobj\n`),
+  ]);
+}
+
+function buildPdfWithFont(
+  content,
+  objects,
+  { resources = "", pageEntries = "" } = {}
+) {
+  return buildSinglePagePdf(
+    "/MediaBox [0 0 200 200] /Contents 4 0 R " +
+      `/Resources << /Font << /F1 5 0 R >> ${resources} >> ${pageEntries}`,
+    [streamObject(content), ...objects]
+  );
+}
+
+function buildTextPdf(
+  content,
+  {
+    fontEntries = "/Encoding /WinAnsiEncoding",
+    objects = [],
+    ...pageOptions
+  } = {}
+) {
+  return buildPdfWithFont(
+    content,
+    [
+      `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica ${fontEntries} >>`,
+      ...objects,
+    ],
+    pageOptions
+  );
+}
+
+function buildToUnicodeTextPdf(content, mappings) {
+  const entries = mappings.map(
+    ([code, text]) =>
+      `<${stringToBytes(code).toHex()}> <${stringToUTF16HexString(text)}>`
+  );
+  const cmap =
+    "1 begincodespacerange <00> <FF> endcodespacerange " +
+    `${entries.length} beginbfchar ${entries.join(" ")} endbfchar`;
+  return buildTextPdf(content, {
+    fontEntries: "/Encoding /WinAnsiEncoding /ToUnicode 6 0 R",
+    objects: [streamObject(cmap)],
+  });
+}
+
+function buildVerticalTextPdf(content) {
+  return buildPdfWithFont(content, [
+    "<< /Type /Font /Subtype /Type0 /BaseFont /VerticalTest " +
+      "/Encoding /UniJIS-UTF16-V /DescendantFonts [6 0 R] >>",
+    "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /VerticalTest " +
+      "/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> " +
+      "/FontDescriptor 7 0 R /DW2 [880 -900] >>",
+    "<< /Type /FontDescriptor /FontName /VerticalTest /Flags 4 " +
+      "/FontBBox [0 -120 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 " +
+      "/CapHeight 700 /StemV 80 >>",
+  ]);
+}
+
 // Builds a PDF sound object's stream dictionary (ISO 32000-1, 12.5.6.16). Pass
 // a key as `null` to omit it (to exercise defaults/missing entries); pass
 // `type: true` to add the optional `/Type /Sound` entry.
@@ -152,6 +226,11 @@ class XRefMock {
   #newTemporaryRefNum = null;
 
   stream = new NullStream();
+
+  pdfManager = {
+    evaluatorOptions: { useWasm: true },
+    imageResizer: new ImageResizer(),
+  };
 
   constructor(array = []) {
     for (const { ref, data } of array) {
@@ -333,6 +412,10 @@ export {
   assemblePdf,
   BoundedXRefMock,
   buildGetDocumentParams,
+  buildSinglePagePdf,
+  buildTextPdf,
+  buildToUnicodeTextPdf,
+  buildVerticalTextPdf,
   CMAP_URL,
   createIdFactory,
   createSoundDict,
@@ -340,7 +423,9 @@ export {
   DefaultFileReaderFactory,
   fetchBuiltInCMapHelper,
   getCrossOriginHostname,
+  ICC_URL,
   STANDARD_FONT_DATA_URL,
+  streamObject,
   TEST_PDFS_PATH,
   TestPdfsServer,
   WASM_URL,

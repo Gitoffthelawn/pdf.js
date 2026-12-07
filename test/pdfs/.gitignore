@@ -158,6 +158,7 @@
 !issue14438.pdf
 !issue14999_reduced.pdf
 !issue22381.pdf
+!issue22630.pdf
 !bad-PageLabels.pdf
 !decodeACSuccessive.pdf
 !issue13003.pdf
@@ -413,6 +414,7 @@
 !bug1627427_reduced.pdf
 !noembed-sjis.pdf
 !vertical.pdf
+!vertical-text-selection.pdf
 !issue13343.pdf
 !ZapfDingbats.pdf
 !bug878026.pdf
@@ -550,6 +552,7 @@
 !listbox_actions.pdf
 !issue11442_reduced.pdf
 !issue11549_reduced.pdf
+!issue22661.pdf
 !issue8097_reduced.pdf
 !issue15262.pdf
 !issue17904.pdf
@@ -638,6 +641,7 @@
 !issue20324.pdf
 !bug1815476.pdf
 !issue16021.pdf
+!xfa_without_dr_fonts.pdf
 !bug1770750.pdf
 !issue19971.pdf
 !issue16063.pdf
@@ -952,6 +956,7 @@
 !saslprep-r6.pdf
 !jpx_smaskindata.pdf
 !nonisolated_blend_smask.pdf
+!nonisolated_blend_group_alpha.pdf
 !signed_verified.pdf
 !function_based_shading_cmyk.pdf
 !large_jpeg_downscale.pdf
@@ -1015,6 +1020,7 @@
 !perf_images_masks.pdf
 !issue22486.pdf
 !issue22487.pdf
+!issue22489.pdf
 !perf_images_repeated.pdf
 !perf_images_inline_raw.pdf
 !perf_images_jpeg_large.pdf
@@ -1072,3 +1078,19 @@
 !bug2021583.pdf
 !issue16880.pdf
 !issue16754.pdf
+!scripting_user_activation.pdf
+!hidden_oc_form_cm.pdf
+!form_unbalanced_restore.pdf
+!annotation_unbalanced_restore.pdf
+!bug2094402.pdf
+!type3_space_gap.pdf
+!issue22616.pdf
+!marked_content_letter_spacing.pdf
+!text_layer_kerning.pdf
+!tiling_shading_ctm.pdf
+!bug2099520.pdf
+!issue22673.pdf
+!axial_shading_pattern_matrix.pdf
+!annotation_shading_ctm.pdf
+!issue22626.pdf
+!text_layer_symbols.pdf

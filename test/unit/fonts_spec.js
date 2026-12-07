@@ -14,23 +14,105 @@
  */
 
 import { CFFCompiler, CFFParser } from "../../src/core/cff_parser.js";
+import { CMap, CMapFactory, IdentityCMap } from "../../src/core/cmap.js";
 import {
   CMAP_URL,
   DefaultBinaryDataFactory,
   fetchBuiltInCMapHelper,
 } from "./test_utils.js";
-import { CMapFactory, IdentityCMap } from "../../src/core/cmap.js";
+import {
+  getTrickyFontName,
+  getTrickyFontNameFromTables,
+} from "../../src/core/tricky_fonts.js";
 import {
   IdentityToUnicodeMap,
   ToUnicodeMap,
 } from "../../src/core/to_unicode_map.js";
 import { CharCodeMap } from "../../src/core/char_code_map.js";
 import { Font } from "../../src/core/fonts.js";
+import { Hellbox } from "../../src/core/hellbox.js";
 import { Name } from "../../src/core/primitives.js";
 import { SEAC_ANALYSIS_ENABLED } from "../../src/core/fonts_utils.js";
 import { Stream } from "../../src/core/stream.js";
 
 describe("Font", () => {
+  describe("Hellbox", () => {
+    const options = {
+      isOffscreenCanvasSupported: true,
+      useWorkerFetch: true,
+      standardFontDataUrl: "./fonts/",
+      wasmUrl: "./wasm/",
+    };
+
+    it("skips fallback preparation when either worker resource URL is missing", async () => {
+      for (const url of ["standardFontDataUrl", "wasmUrl"]) {
+        const prepare = await Hellbox.prepare(
+          { options: { ...options, [url]: null } },
+          { standardFontName: "Helvetica", systemFontInfo: {} }
+        );
+        expect(prepare).withContext(url).toBeNull();
+      }
+    });
+
+    it("defers the coverage check and skips generation for a covered font", async () => {
+      const handler = {
+        sendWithPromise: jasmine.createSpy().and.resolveTo(true),
+      };
+      const font = {
+        standardFontName: "Helvetica",
+        systemFontInfo: {},
+        getMissingFileGlyphs: jasmine
+          .createSpy()
+          .and.returnValue([{ codePoint: 65 }]),
+      };
+      const prepare = await Hellbox.prepare({ handler, options }, font);
+      expect(font.getMissingFileGlyphs).not.toHaveBeenCalled();
+
+      await prepare();
+      expect(handler.sendWithPromise).toHaveBeenCalledOnceWith(
+        "LoadSystemFont",
+        {
+          systemFontInfo: font.systemFontInfo,
+          codePoints: Uint32Array.of(65),
+        },
+        [jasmine.any(ArrayBuffer)]
+      );
+    });
+  });
+
+  describe("spaceWidth", () => {
+    function createFont(space, widths, cMap = null) {
+      const toUnicode = new CharCodeMap();
+      toUnicode.set(6, space);
+      return new Font(
+        "Helvetica",
+        null,
+        {
+          type: cMap ? "CIDFontType2" : "Type1",
+          composite: !!cMap,
+          cMap,
+          toUnicode: new ToUnicodeMap(toUnicode),
+          differences: new Map(),
+          defaultEncoding: [],
+          widths,
+          defaultWidth: 1000,
+        },
+        {}
+      );
+    }
+
+    it("uses a numeric space entry in ToUnicode", () => {
+      expect(createFont(0x20, { 6: 278 }).spaceWidth).toBe(278);
+    });
+
+    it("uses the CID of a space found in ToUnicode", () => {
+      const cMap = new CMap();
+      cMap.mapOne(6, 106);
+      const font = createFont(" ", { 6: 100, 106: 278 }, cMap);
+      expect(font.spaceWidth).toBe(278);
+    });
+  });
+
   describe("charsToGlyphs", () => {
     // Match the sparse metric arrays from PartialEvaluator.extractWidths.
     function createFont(vertical) {
@@ -591,5 +673,38 @@ describe("Font", () => {
       expect(font.missingFile).toBeFalse();
       expect(getHorizontalExtents(font.data)).toEqual([0, 0x0fff]);
     });
+  });
+});
+
+describe("Tricky fonts", () => {
+  function createTable(length, firstWord) {
+    const view = new DataView(new ArrayBuffer(length));
+    view.setUint32(0, firstWord);
+    return { length, view };
+  }
+
+  it("matches the lengths and checksums of the hint tables", () => {
+    const tables = {
+      "cvt ": createTable(0x350, 0x11e5ead4),
+      fpgm: createTable(0x9063, 0x5a30c93b),
+      prep: createTable(0x7e, 0x13a42602),
+    };
+    // The last fpgm byte adds 0x100 to the DFKai-SB checksum.
+    tables.fpgm.view.setUint8(0x9062, 1);
+    expect(getTrickyFontNameFromTables(tables)).toBe("DFKai-SB");
+
+    expect(getTrickyFontNameFromTables({ ...tables, prep: null })).toBeNull();
+    tables.fpgm.view.setUint8(0x9062, 2);
+    expect(getTrickyFontNameFromTables(tables)).toBeNull();
+  });
+
+  it("identifies a tricky font from its name", () => {
+    expect(getTrickyFontName("ABCDEF+DFKaiShu-SB-Estd-BF")).toBe(
+      "DFKaiShu-SB-Estd-BF"
+    );
+    expect(getTrickyFontName("Arial")).toBeNull();
+    expect(getTrickyFontName(undefined)).toBeNull();
+    // Use the ASCII match when the name would require Mac Roman transcoding.
+    expect(getTrickyFontName("DFHei Caf\u00e9")).toBe("DFHei");
   });
 });

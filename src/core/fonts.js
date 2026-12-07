@@ -59,6 +59,10 @@ import {
   getSupplementalGlyphMapForCalibri,
   getSupplementalGlyphMapForTrebuchetMS,
 } from "./standard_fonts.js";
+import {
+  getTrickyFontName,
+  getTrickyFontNameFromTables,
+} from "./tricky_fonts.js";
 import { IdentityToUnicodeMap, ToUnicodeMap } from "./to_unicode_map.js";
 import { CFFFont } from "./cff_font.js";
 import { CharCodeMap } from "./char_code_map.js";
@@ -67,6 +71,7 @@ import { DataBuilder } from "./data_builder.js";
 import { FontRendererFactory } from "./font_renderer.js";
 import { getFontBasicMetrics } from "./metrics.js";
 import { getLookupTableFactory } from "./core_utils.js";
+import { getMirroredChar } from "./bidi.js";
 import { MathClamp } from "../shared/math_clamp.js";
 import { OpenTypeFileBuilder } from "./opentype_file_builder.js";
 import { pruneCompositeGlyphCycles } from "./glyf.js";
@@ -236,7 +241,41 @@ function amendFallbackToUnicode(properties) {
   properties.toUnicode.amend(toUnicode);
 }
 
+// The characters of the glyph shapes, from the glyph names or else the Unicode
+// cmap of the font, for the char codes whose ToUnicode entry is a mirrored
+// character.
+function getMirroredGlyphShapes(
+  charCodeToGlyphId,
+  toUnicode,
+  glyphNames,
+  getUnicodeCmap
+) {
+  let shapes = null,
+    glyphsUnicodeMap,
+    glyphIdToUnicode;
+  for (const [charCode, glyphId] of charCodeToGlyphId) {
+    const unicode = toUnicode.get(charCode);
+    if (!unicode || !getMirroredChar(unicode)) {
+      continue;
+    }
+    const glyphName = glyphNames?.[glyphId];
+    let shape =
+      glyphName &&
+      getUnicodeForGlyph(glyphName, (glyphsUnicodeMap ??= getGlyphsUnicode()));
+    if (!(shape > 0)) {
+      glyphIdToUnicode ??= getUnicodeCmap();
+      shape = glyphIdToUnicode.get(glyphId);
+    }
+    if (shape > 0) {
+      (shapes ??= new Map()).set(charCode, String.fromCodePoint(shape));
+    }
+  }
+  return shapes;
+}
+
 class Glyph {
+  #isUnicodeVisual;
+
   constructor(
     fontExtraProperties,
     originalCharCode,
@@ -248,8 +287,10 @@ class Glyph {
     operatorListId,
     isSpace,
     isInFont,
-    isRotated
+    isRotated,
+    isUnicodeVisual
   ) {
+    this.#isUnicodeVisual = isUnicodeVisual;
     if (fontExtraProperties) {
       this.originalCharCode = originalCharCode;
     }
@@ -262,6 +303,11 @@ class Glyph {
     this.isSpace = isSpace;
     this.isInFont = isInFont;
     this.isRotated = isRotated;
+  }
+
+  // The Unicode is the glyph shape's character, to mirror at an RTL level.
+  get isUnicodeVisual() {
+    return this.#isUnicodeVisual;
   }
 
   /**
@@ -1062,6 +1108,12 @@ class Font {
 
   #generatedCodePoints = null;
 
+  #encodingToUnicode = null;
+
+  #glyphShapes = null;
+
+  #hasIncludedToUnicodeMap = false;
+
   #id = null;
 
   #isCFFCompiled = false;
@@ -1144,6 +1196,8 @@ class Font {
     this.bbox = properties.bbox;
     this.defaultEncoding = properties.defaultEncoding;
     this.toUnicode = properties.toUnicode;
+    this.#encodingToUnicode = properties.encodingToUnicode ?? null;
+    this.#hasIncludedToUnicodeMap = !!properties.hasIncludedToUnicodeMap;
 
     if (properties.type === "Type3") {
       for (let charCode = 0; charCode < 256; charCode++) {
@@ -1513,6 +1567,7 @@ class Font {
       this.toFontChar.set(charCode, fontCharCode);
     }
     this.#glyphCache.clear();
+    this.#charsCache.clear();
     if (replacesFont) {
       this.systemFontInfo = null;
       this.loadedName = name;
@@ -2377,7 +2432,8 @@ class Font {
       const missingGlyphs = new Uint8Array(numGlyphs);
       // Compute all offsets before choosing the loca format.
       const newOffsets = new Uint32Array(numGlyphsOut + 1);
-      let writeOffset = 0;
+      let writeOffset = 0,
+        isLong = isGlyphLocationsLong;
       for (i = 0; i < numGlyphs; i++) {
         const glyphProfile = droppedGlyphs.has(i)
           ? { length: 0, sizeOfInstructions: 0 }
@@ -2397,6 +2453,8 @@ class Font {
           maxSizeOfInstructions = glyphProfile.sizeOfInstructions;
         }
         writeOffset += newLength;
+        // Short loca offsets require every glyph length to be even.
+        isLong ||= (newLength & 1) !== 0;
         newOffsets[i + 1] = writeOffset;
       }
 
@@ -2423,25 +2481,31 @@ class Font {
         glyf.data = newGlyfData.subarray(0, writeOffset);
       }
 
-      // Short loca offsets must be even and at most 0x1fffe.
-      const isLong =
-        isGlyphLocationsLong ||
-        newOffsets.some(offset => offset > 0x1fffe || offset & 1);
+      // The last offset is the largest, including the duplicated glyph.
+      isLong ||= newOffsets[numGlyphsOut] > 0x1fffe;
       // indexToLocFormat: 0 = short, 1 = long.
       head.data[50] = 0;
       head.data[51] = isLong ? 1 : 0;
 
-      const locaBuilder = new DataBuilder({
-        exactLength: (isLong ? 4 : 2) * newOffsets.length,
-      });
-      for (const offset of newOffsets) {
-        if (isLong) {
-          locaBuilder.setInt32(offset);
-        } else {
-          locaBuilder.setInt16(offset / 2);
+      // Write offsets directly to avoid DataBuilder calls in cold code.
+      const numOffsets = newOffsets.length;
+      const newLocaData = new Uint8Array((isLong ? 4 : 2) * numOffsets);
+      if (isLong) {
+        for (i = 0, j = 0; i < numOffsets; i++, j += 4) {
+          const offset = newOffsets[i];
+          newLocaData[j] = offset >>> 24;
+          newLocaData[j + 1] = offset >> 16;
+          newLocaData[j + 2] = offset >> 8;
+          newLocaData[j + 3] = offset;
+        }
+      } else {
+        for (i = 0, j = 0; i < numOffsets; i++, j += 2) {
+          const offset = newOffsets[i];
+          newLocaData[j] = offset >> 9;
+          newLocaData[j + 1] = offset >> 1;
         }
       }
-      loca.data = locaBuilder.data;
+      loca.data = newLocaData;
 
       return {
         missingGlyphs,
@@ -3021,6 +3085,8 @@ class Font {
     tables.maxp.data[4] = numGlyphsOut >> 8;
     tables.maxp.data[5] = numGlyphsOut & 255;
 
+    // The programs must be checked before being sanitized.
+    const trickyNameFromTables = getTrickyFontNameFromTables(tables);
     const hintsValid = sanitizeTTPrograms(
       tables.fpgm,
       tables.prep,
@@ -3093,10 +3159,18 @@ class Font {
       lineGap: signedInt16(tables.hhea.data[8], tables.hhea.data[9]),
     };
 
-    // PDF FontDescriptor metrics lie -- using data from actual font.
-    this.ascent = metricsOverride.ascent / metricsOverride.unitsPerEm;
-    this.descent = metricsOverride.descent / metricsOverride.unitsPerEm;
-    this.lineGap = metricsOverride.lineGap / metricsOverride.unitsPerEm;
+    // PDF FontDescriptor metrics lie -- using data from actual font, unless
+    // they're obviously wrong.
+    const { unitsPerEm, ascent, descent, lineGap } = metricsOverride;
+    // Four ems leaves room for unusually tall fonts while filtering out
+    // implausible heights that would misplace text layer spans.
+    if (ascent > 0 && descent <= 0 && ascent - descent <= 4 * unitsPerEm) {
+      this.ascent = ascent / unitsPerEm;
+      this.descent = descent / unitsPerEm;
+      this.lineGap = lineGap / unitsPerEm;
+    } else {
+      this.lineGap = 0;
+    }
 
     if (this.cssFontInfo?.lineHeight) {
       this.lineHeight = this.cssFontInfo.metrics.lineHeight;
@@ -3106,9 +3180,8 @@ class Font {
     }
 
     // The 'post' table has glyphs names.
-    if (tables.post) {
-      readPostScriptTable(tables.post, properties, numGlyphs);
-    }
+    const hasGlyphNames =
+      !!tables.post && readPostScriptTable(tables.post, properties, numGlyphs);
 
     // The original 'post' table is not needed, replace it.
     tables.post = {
@@ -3123,6 +3196,7 @@ class Font {
       return !missingGlyphs?.[glyphId];
     }
 
+    let cmapTable = null;
     if (properties.composite) {
       const { cidToGidMap, cMap } = properties;
       const isCidToGidMapEmpty = !cidToGidMap?.size;
@@ -3143,7 +3217,7 @@ class Font {
     } else {
       // Most of the following logic in this code branch is based on the
       // 9.6.6.4 of the PDF spec.
-      const cmapTable = readCmapTable(
+      cmapTable = readCmapTable(
         tables.cmap,
         font,
         this.isSymbolicFont,
@@ -3294,6 +3368,35 @@ class Font {
       charCodeToGlyphId.set(0, 0);
     }
 
+    if (properties.hasIncludedToUnicodeMap) {
+      this.#glyphShapes = getMirroredGlyphShapes(
+        charCodeToGlyphId,
+        this.toUnicode,
+        hasGlyphNames ? properties.glyphNames : null,
+        () => {
+          const glyphIdToUnicode = new Map();
+          if (!tables.cmap) {
+            return glyphIdToUnicode;
+          }
+          // Prefer the (3, 1) table, even for a symbolic font.
+          cmapTable ??= readCmapTable(
+            tables.cmap,
+            font,
+            /* isSymbolicFont = */ false,
+            /* hasEncoding = */ true,
+            numGlyphs
+          );
+          const { platformId, encodingId, mappings } = cmapTable;
+          if (platformId === 0 || (platformId === 3 && encodingId === 1)) {
+            for (const { charCode, glyphId } of mappings) {
+              glyphIdToUnicode.getOrInsert(glyphId, charCode);
+            }
+          }
+          return glyphIdToUnicode;
+        }
+      );
+    }
+
     // Typically glyph 0 is duplicated and the mapping must be updated, but if
     // there isn't enough room to duplicate, the glyph id is left the same. In
     // this case, glyph 0 may not work correctly, but that is better than
@@ -3332,25 +3435,34 @@ class Font {
       }
     }
 
-    // Re-creating 'name' table
-    if (!tables.name) {
-      tables.name = {
-        tag: "name",
-        data: createNameTable(this.name),
-      };
-    } else {
-      // ... using existing 'name' table as prototype
-      const [namePrototype, nameRecords] = readNameTable(tables.name);
+    // Use the original name table as a prototype when rebuilding it.
+    const [namePrototype, nameRecords] = tables.name
+      ? readNameTable(tables.name)
+      : [[[], []], null];
+    const [macNames, windowsNames] = namePrototype;
 
-      tables.name.data = createNameTable(name, namePrototype);
-      this.psName = namePrototype[0][6] || null;
+    // OTS needs a recognized Macintosh family name to preserve the glyph
+    // bounds of tricky fonts (issue 22550).
+    if ((tables.fpgm || tables.prep) && !getTrickyFontName(macNames[1])) {
+      const familyName =
+        getTrickyFontName(windowsNames[1]) ??
+        getTrickyFontName(name) ??
+        trickyNameFromTables;
+      if (familyName) {
+        macNames[1] = familyName;
+      }
+    }
 
+    const nameData = createNameTable(name, namePrototype);
+    if (tables.name) {
+      this.psName = macNames[6] || null;
       if (!properties.composite) {
         // For TrueType fonts that do not include `ToUnicode` or `Encoding`
         // data, attempt to use the name-table to improve text selection.
         adjustTrueTypeToUnicode(properties, this.isSymbolicFont, nameRecords);
       }
     }
+    tables.name = { tag: "name", data: nameData };
 
     const builder = new OpenTypeFileBuilder(header.version);
     for (const tableTag in tables) {
@@ -3595,41 +3707,45 @@ class Font {
   }
 
   get spaceWidth() {
-    // trying to estimate space character width
-    const possibleSpaceReplacements = ["space", "minus", "one", "i", "I"];
+    const { widths, toUnicode } = this;
     let width;
-    for (const glyphName of possibleSpaceReplacements) {
-      // if possible, getting width by glyph name
-      if (glyphName in this.widths) {
-        width = this.widths[glyphName];
+    for (const glyphName of ["space", "minus", "one", "i", "I"]) {
+      if (glyphName in widths) {
+        width = widths[glyphName];
         break;
       }
-      const glyphsUnicodeMap = getGlyphsUnicode();
-      const glyphUnicode = glyphsUnicodeMap[glyphName];
-      // finding the charcode via unicodeToCID map
-      let charcode = 0;
-      if (this.composite && this.cMap.contains(glyphUnicode)) {
-        charcode = this.cMap.lookup(glyphUnicode);
 
-        if (typeof charcode === "string") {
-          charcode = convertCidString(glyphUnicode, charcode);
+      const unicode = getGlyphsUnicode()[glyphName];
+      const cid = this.#lookupCid(unicode);
+      width = widths[cid ?? unicode];
+      let charCode = -1;
+      if (cid === undefined) {
+        if (glyphName === "space" && toUnicode instanceof ToUnicodeMap) {
+          // Check the conventional code before scanning the map in reverse.
+          const mapped = toUnicode.get(unicode);
+          if (!width || (mapped !== " " && mapped !== unicode)) {
+            charCode = toUnicode.charCodeOf(" ");
+            if (charCode === -1) {
+              charCode = toUnicode.charCodeOf(unicode);
+            }
+          }
+        } else {
+          charCode = toUnicode?.charCodeOf(unicode) ?? -1;
         }
       }
-      // ... via toUnicode map
-      if (!charcode && this.toUnicode) {
-        charcode = this.toUnicode.charCodeOf(glyphUnicode);
+      if (charCode >= 0) {
+        width = widths[this.#lookupCid(charCode) ?? charCode] || width;
       }
-      // setting it to unicode if negative or undefined
-      if (charcode <= 0) {
-        charcode = glyphUnicode;
-      }
-      // trying to get width via charcode
-      width = this.widths[charcode];
       if (width) {
-        break; // the non-zero width found
+        break;
       }
     }
     return shadow(this, "spaceWidth", width || this.defaultWidth);
+  }
+
+  #lookupCid(charCode) {
+    const cid = this.cMap?.lookup(charCode);
+    return typeof cid === "string" ? convertCidString(charCode, cid) : cid;
   }
 
   /**
@@ -3644,14 +3760,7 @@ class Font {
     }
     let fontCharCode, width, operatorListId;
 
-    let widthCode = charcode;
-    if (this.cMap?.contains(charcode)) {
-      widthCode = this.cMap.lookup(charcode);
-
-      if (typeof widthCode === "string") {
-        widthCode = convertCidString(charcode, widthCode);
-      }
-    }
+    const widthCode = this.#lookupCid(charcode) ?? charcode;
     width = this.widths[widthCode];
     if (typeof width !== "number") {
       width = this.defaultWidth;
@@ -3750,10 +3859,29 @@ class Font {
       operatorListId,
       isSpace,
       isInFont,
-      isRotated
+      isRotated,
+      this.#isUnicodeVisual(charcode)
     );
     this.#glyphCache.set(charcode, glyph);
     return glyph;
+  }
+
+  // Whether a mirrored character is the one of the glyph shape. A ToUnicode
+  // map can give the logical character instead, so the shape must be known,
+  // from its name in the font or else from the encoding.
+  #isUnicodeVisual(charcode) {
+    const unicode = this.toUnicode.get(charcode);
+    if (!unicode || !getMirroredChar(unicode)) {
+      return false;
+    }
+    if (!this.#hasIncludedToUnicodeMap) {
+      // The characters come from the glyph names or the CID ordering.
+      return !(this.toUnicode instanceof IdentityToUnicodeMap);
+    }
+    const shape =
+      this.#glyphShapes?.get(charcode) ??
+      this.#encodingToUnicode?.get(charcode);
+    return shape === unicode;
   }
 
   #hasVerticalVariant(charcode) {
@@ -3918,4 +4046,4 @@ class ErrorFont {
   }
 }
 
-export { ErrorFont, Font };
+export { createCmapTable, createNameTable, createPostTable, ErrorFont, Font };

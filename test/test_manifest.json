@@ -3552,9 +3552,9 @@
     "link": true,
     "rounds": 1,
     "firstPage": 1,
-    "lastPage": 2,
+    "lastPage": 3,
     "type": "eq",
-    "about": "Type3 fonts with pattern resources; both pages need to be tested, otherwise the bug won't manifest."
+    "about": "Type3 fonts with pattern resources; multiple pages need to be tested, otherwise the bug won't manifest."
   },
   {
     "id": "issue16127-partial",
@@ -7705,6 +7705,13 @@
     "type": "eq"
   },
   {
+    "id": "issue22489",
+    "file": "pdfs/issue22489.pdf",
+    "md5": "3dc3133e9d9d7147125957d4bbdac941",
+    "rounds": 1,
+    "type": "eq"
+  },
+  {
     "id": "scorecard_reduced",
     "file": "pdfs/scorecard_reduced.pdf",
     "md5": "aa8ed0827092c963eea64adb718a3806",
@@ -7913,6 +7920,14 @@
     "type": "eq"
   },
   {
+    "id": "vertical-text-selection",
+    "file": "pdfs/vertical-text-selection.pdf",
+    "md5": "853af472bcefe8a9efd3a7c6ad393ed3",
+    "rounds": 1,
+    "type": "text",
+    "about": "Text-layer glyph positions in straight and slanted vertical columns with uneven spacing."
+  },
+  {
     "id": "bug1425312",
     "file": "pdfs/bug1425312.pdf",
     "md5": "5b1e7d3e4ba7792fab2b69d1836df5a9",
@@ -7992,6 +8007,15 @@
     "md5": "c7eca682d70a976dfc4b7e64d3e9f1ce",
     "rounds": 1,
     "type": "eq"
+  },
+  {
+    "id": "xfa_without_dr_fonts",
+    "file": "pdfs/xfa_without_dr_fonts.pdf",
+    "md5": "80d3a2f5eb7332010ca35d33348d4011",
+    "rounds": 1,
+    "enableXfa": true,
+    "type": "eq",
+    "about": "Pure XFA form without fonts in the AcroForm /DR."
   },
   {
     "id": "issue3207",
@@ -10325,6 +10349,13 @@
     "rounds": 1,
     "annotations": true,
     "type": "eq"
+  },
+  {
+    "id": "issue22661-text",
+    "file": "pdfs/issue22661.pdf",
+    "md5": "b46312c818c8e4422b9bbd59b290ddb1",
+    "rounds": 1,
+    "type": "text"
   },
   {
     "id": "multiline_compress",
@@ -13951,6 +13982,13 @@
     "useWasm": false
   },
   {
+    "id": "issue22630",
+    "file": "pdfs/issue22630.pdf",
+    "md5": "ae55d40dd3dd41592a831aea708de827",
+    "rounds": 1,
+    "type": "eq"
+  },
+  {
     "id": "jbig2_bitmap_symbol_textbottomright",
     "file": "pdfs/bitmap-symbol-textbottomright.pdf",
     "md5": "e8354ea479cc578aaf62f5105dffb848",
@@ -14638,6 +14676,13 @@
     "id": "nonisolated_blend_smask",
     "file": "pdfs/nonisolated_blend_smask.pdf",
     "md5": "4b87611416be34894eeb19c158fafbad",
+    "rounds": 1,
+    "type": "eq"
+  },
+  {
+    "id": "nonisolated_blend_group_alpha",
+    "file": "pdfs/nonisolated_blend_group_alpha.pdf",
+    "md5": "35ce80c5d6523531f41f60d4c127ad3b",
     "rounds": 1,
     "type": "eq"
   },
@@ -15374,5 +15419,104 @@
     "rounds": 1,
     "type": "eq",
     "about": "Duplicate .notdef glyphs in a CFF font; char code 0 uses the last."
+  },
+  {
+    "id": "hidden_oc_form_cm",
+    "file": "pdfs/hidden_oc_form_cm.pdf",
+    "md5": "578897c16495b96ce9997be1ec481f6e",
+    "rounds": 1,
+    "type": "eq",
+    "about": "The transform of a form in hidden optional content doesn't leak."
+  },
+  {
+    "id": "form_unbalanced_restore",
+    "file": "pdfs/form_unbalanced_restore.pdf",
+    "md5": "0d379b121f35fab593907a6d624f6dcc",
+    "rounds": 1,
+    "type": "eq",
+    "about": "An unmatched Q must preserve the form's transform"
+  },
+  {
+    "id": "annotation_unbalanced_restore",
+    "file": "pdfs/annotation_unbalanced_restore.pdf",
+    "md5": "56cdbf740ba13067152fb352ac802d86",
+    "rounds": 1,
+    "type": "eq",
+    "about": "An unmatched Q must preserve the annotation's transform"
+  },
+  {
+    "id": "issue22550",
+    "file": "pdfs/issue22550.pdf",
+    "md5": "78b11e29be8010052d0f44ea5c5696c1",
+    "rounds": 1,
+    "link": true,
+    "type": "eq",
+    "about": "A subsetted DFKai-SB font (tricky font) without its family name"
+  },
+  {
+    "id": "type3_space_gap",
+    "file": "pdfs/type3_space_gap.pdf",
+    "md5": "e28e683264410975cadde74f0fd0988e",
+    "rounds": 1,
+    "type": "text",
+    "about": "Type 3 glyphs sized by their bbox, with spaces from TJ gaps around Tz and line moves"
+  },
+  {
+    "id": "bug810214-text-layer-fonts",
+    "file": "pdfs/bug810214.pdf",
+    "md5": "2b7243178f5dd5fd3edc7b6649e4bdf3",
+    "link": true,
+    "rounds": 1,
+    "lastPage": 1,
+    "type": "text",
+    "about": "Bitmap Type 3 fonts sized by their bbox, with a flipped font matrix"
+  },
+  {
+    "id": "issue22616",
+    "file": "pdfs/issue22616.pdf",
+    "md5": "8ac400a611278cd679e7542cea936cc5",
+    "rounds": 1,
+    "type": "eq",
+    "about": "Function-based shading scaled by the page CTM or by a shading, form, or pattern matrix."
+  },
+  {
+    "id": "tiling_shading_ctm",
+    "file": "pdfs/tiling_shading_ctm.pdf",
+    "md5": "dcc7fcfaa08f6fbbd79dcadc5224d8de",
+    "rounds": 1,
+    "type": "eq",
+    "about": "Function-based shading in tiling patterns scaled by the pattern space."
+  },
+  {
+    "id": "issue22673",
+    "file": "pdfs/issue22673.pdf",
+    "md5": "85f0c746bc53132af717f00aa19afd44",
+    "rounds": 1,
+    "type": "eq",
+    "about": "Diagonal axial shading with a non-uniform pattern matrix."
+  },
+  {
+    "id": "axial_shading_pattern_matrix",
+    "file": "pdfs/axial_shading_pattern_matrix.pdf",
+    "md5": "edf1c3d84226b2eb02cec9ec0bf12ed7",
+    "rounds": 1,
+    "type": "eq",
+    "about": "Axial shadings with axis-aligned, skewed and BBox-clipped pattern matrices."
+  },
+  {
+    "id": "annotation_shading_ctm",
+    "file": "pdfs/annotation_shading_ctm.pdf",
+    "md5": "df56ccccafa7dce0b22b8117f8f7eefc",
+    "rounds": 1,
+    "type": "eq",
+    "about": "Function-based shading in annotation appearances scaled to their rect."
+  },
+  {
+    "id": "text_layer_symbols",
+    "file": "pdfs/text_layer_symbols.pdf",
+    "md5": "6313abedfde88e3214e321f54fc51f3e",
+    "rounds": 1,
+    "type": "text",
+    "about": "Text layer spacing fitted across symbols, superscripts, modifier and math italic letters."
   }
 ]

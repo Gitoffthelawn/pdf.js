@@ -19,6 +19,7 @@ import {
   LocalColorSpaceCache,
 } from "../../src/core/image_utils.js";
 import { BaseStream } from "../../src/core/base_stream.js";
+import { IDENTITY_MATRIX } from "../../src/core/core_utils.js";
 import { Pattern } from "../../src/core/pattern.js";
 import { PDFFunctionFactory } from "../../src/core/function.js";
 
@@ -40,22 +41,20 @@ class ShadingInput {
     return shading instanceof BaseStream ? shading.dict : shading;
   }
 
-  /**
-   * @returns {Array} Shading arguments with a reset stream and fresh caches.
-   */
-  args() {
+  async getIR() {
     const shading = this.#shading;
     if (shading instanceof BaseStream) {
       shading.reset();
     }
-    return [
+    const pattern = await Pattern.parseShading(
       shading,
       this.#xref,
       this.#resources,
       new PDFFunctionFactory({ xref: this.#xref }),
       new GlobalColorSpaceCache(),
-      new LocalColorSpaceCache(),
-    ];
+      new LocalColorSpaceCache()
+    );
+    return pattern.getIR(pattern.getSamplingGrid?.(IDENTITY_MATRIX));
   }
 }
 
@@ -80,7 +79,7 @@ async function captureShadings(filename, filter = () => true, options) {
     throw new Error(`No matching shading in "${filename}".`);
   }
   for (const input of shadings) {
-    if (Pattern.parseShading(...input.args()).getIR()[0] === "Dummy") {
+    if ((await input.getIR())[0] === "Dummy") {
       throw new Error(`Shading in "${filename}" can't be replayed.`);
     }
   }

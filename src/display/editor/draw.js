@@ -260,6 +260,11 @@ class DrawingEditor extends AnnotationEditor {
     return this.rotation;
   }
 
+  /** @inheritdoc */
+  get _positionRotation() {
+    return this._drawRotation;
+  }
+
   get _opacityName() {
     return this.constructor.typesMap.get(this.opacityType);
   }
@@ -411,7 +416,7 @@ class DrawingEditor extends AnnotationEditor {
   }
 
   /** @inheritdoc */
-  _onTranslating(_x, _y) {
+  _onTranslating() {
     this.parent?.drawLayer.updateProperties(this._drawId, {
       bbox: this.#rotateBox(),
     });
@@ -419,18 +424,14 @@ class DrawingEditor extends AnnotationEditor {
 
   /** @inheritdoc */
   _onTranslated() {
-    this.parent?.drawLayer.updateProperties(
-      this._drawId,
-      DrawingEditor._mergeSVGProperties(
-        this._drawOutlines.getPathTranslatedSVGProperties(
-          this.#convertToDrawSpace(),
-          this.parentDimensions
-        ),
-        {
-          bbox: this.#rotateBox(),
-        }
-      )
+    const properties = this._drawOutlines.getPathTranslatedSVGProperties(
+      this.#convertToDrawSpace(),
+      this.parentDimensions
     );
+    this.parent?.drawLayer.updateProperties(this._drawId, {
+      ...properties,
+      bbox: this.#rotateBox(),
+    });
   }
 
   _onStartDragging() {
@@ -522,13 +523,15 @@ class DrawingEditor extends AnnotationEditor {
     }
 
     this.#addToDrawLayer();
-    this.#updateBbox(this._drawOutlines.box);
-
     if (!this.isAttachedToDOM) {
       // At some point this editor was removed and we're rebuilding it,
       // hence we must add it to its parent.
       this.parent.add(this);
     }
+
+    // Detached drawings don't receive zoom or rotation updates.
+    this.#updateScale(/* forceUpdate = */ true);
+    this.rotate();
   }
 
   setParent(parent) {
@@ -627,11 +630,15 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
-  #updateBbox(bbox) {
+  #updateBbox(bbox, fixPosition = true) {
     [this.x, this.y, this.width, this.height] =
       this.#convertToParentSpace(bbox);
     if (this.div) {
-      this.fixAndSetPosition();
+      if (fixPosition) {
+        this.fixAndSetPosition();
+      } else {
+        this.setPosition();
+      }
       this.setDims();
     }
     this._onResized();
@@ -740,6 +747,16 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
+  /** @inheritdoc */
+  _setRotation(rotation) {
+    super._setRotation(rotation);
+    const properties = this._drawOutlines.setRotation(rotation);
+    if (this._drawId === null) {
+      return;
+    }
+    this.parent.drawLayer.updateProperties(this._drawId, properties);
+  }
+
   /**
    * @inheritdoc
    * @param {number} [parentRotation] - The parent rotation to apply.
@@ -791,16 +808,53 @@ class DrawingEditor extends AnnotationEditor {
     }
   }
 
+  /** @inheritdoc */
+  get dragState() {
+    return {
+      ...super.dragState,
+      innerMargin: this._drawOutlines.innerMargin,
+    };
+  }
+
+  /** @inheritdoc */
+  _setParentAndPosition(parent, state, fixPosition) {
+    if (!this.parent) {
+      // Catch up on zoom changes missed while detached.
+      this.#updateScale();
+    }
+    // Adjust for padding changes to restore the path's PDF position.
+    const marginDelta = state.innerMargin - this._drawOutlines.innerMargin;
+    const [dx, dy] = DrawingEditor._rotatePoint(
+      marginDelta,
+      marginDelta,
+      this._positionRotationOnPage(state.pageRotation)
+    );
+    const [width, height] = state.pageDimensions;
+    super._setParentAndPosition(
+      parent,
+      { ...state, x: state.x + dx / width, y: state.y + dy / height },
+      fixPosition
+    );
+  }
+
   onScaleChanging() {
     if (!this.parent) {
       return;
     }
+    this.#updateScale();
+  }
+
+  #updateScale(forceUpdate = false) {
     const bbox = this._drawOutlines.updateParentDimensions(
       this.parentDimensions,
-      this.parent.scale
+      this.parentScale
     );
-    if (bbox) {
-      this.#updateBbox(bbox);
+    if (bbox || forceUpdate) {
+      // Only the editor padding changes with zoom. The stroke stays put.
+      this.#updateBbox(
+        bbox ?? this._drawOutlines.box,
+        /* fixPosition = */ false
+      );
     }
   }
 
@@ -868,6 +922,15 @@ class DrawingEditor extends AnnotationEditor {
   }
 
   /**
+   * @param {AnnotationEditorLayer} _parent
+   * @param {HTMLElement} target
+   * @returns {DOMRect} Drawing bounds in viewport coordinates.
+   */
+  static _getDrawingBox(_parent, target) {
+    return target.getBoundingClientRect();
+  }
+
+  /**
    * @param {PointerEvent} event
    * @param {PointerEvent} [referenceEvent]
    * @returns {Array<number>}
@@ -930,7 +993,7 @@ class DrawingEditor extends AnnotationEditor {
       y: boxY,
       width: parentWidth,
       height: parentHeight,
-    } = target.getBoundingClientRect();
+    } = this._getDrawingBox(parent, target);
 
     const ac = (DrawingEditor.#currentDrawingAC = new AbortController());
     const signal = parent.combinedSignal(ac);

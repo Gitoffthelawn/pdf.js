@@ -43,6 +43,7 @@ async function runTests(results) {
       "ink_editor_spec.mjs",
       "presentation_mode_spec.mjs",
       "reorganize_pages_spec.mjs",
+      "scripting_commands_spec.mjs",
       "scripting_spec.mjs",
       "signature_editor_spec.mjs",
       "simple_viewer_spec.mjs",
@@ -53,6 +54,7 @@ async function runTests(results) {
       "text_layer_images_spec.mjs",
       "thumbnail_view_spec.mjs",
       "viewer_spec.mjs",
+      "webgpu_spec.mjs",
     ],
   });
 

@@ -20,8 +20,8 @@ import {
   unreachable,
   Util,
 } from "../shared/util.js";
-import { drawMeshWithGPU, isGPUReady, loadMeshShader } from "./webgpu.js";
 import { CanvasNestedDependencyTracker } from "./canvas_dependency_tracker.js";
+import { drawMeshWithGPU } from "./webgpu.js";
 import { getCurrentTransform } from "./display_utils.js";
 
 const PathType = {
@@ -78,7 +78,8 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
     return (
       this._p0[0] === 0 &&
       this._p0[1] === 0 &&
-      (!this.isRadial() || (this._p1[0] === 0 && this._p1[1] === 0))
+      this._p1[0] === 0 &&
+      this._p1[1] === 0
     );
   }
 
@@ -112,6 +113,21 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
       Util.applyTransform(secondPoint, transform);
     }
     if (this._type === "axial") {
+      if (transform) {
+        // The color bands are mapped by the inverse transpose of the
+        // transform, hence the second point is moved along their normal.
+        const [a, b, c, d] = transform;
+        const dx = this._p1[0] - this._p0[0];
+        const dy = this._p1[1] - this._p0[1];
+        const hx = d * dx - b * dy;
+        const hy = a * dy - c * dx;
+        const hh = hx * hx + hy * hy;
+        if (hh > 0) {
+          const s = ((a * d - b * c) * (dx * dx + dy * dy)) / hh;
+          secondPoint[0] = firstPoint[0] + s * hx;
+          secondPoint[1] = firstPoint[1] + s * hy;
+        }
+      }
       grad = ctx.createLinearGradient(
         firstPoint[0],
         firstPoint[1],
@@ -215,27 +231,25 @@ class RadialAxialShadingPattern extends BaseShadingPattern {
   getPattern(ctx, owner, inverse, pathType) {
     const transferMaps = owner.current.transferMapsFallback;
     if (pathType === PathType.STROKE || pathType === PathType.FILL) {
-      if (this.isOriginBased() && !transferMaps) {
+      if (!transferMaps && !this._bbox) {
         let transf = Util.transform(inverse, owner.baseTransform);
         if (this.matrix) {
           transf = Util.transform(transf, this.matrix);
         }
-        const precision = 1e-3;
-        const n1 = Math.hypot(transf[0], transf[1]);
-        const n2 = Math.hypot(transf[2], transf[3]);
-        const ps = (transf[0] * transf[2] + transf[1] * transf[3]) / (n1 * n2);
-        if (Math.abs(ps) < precision) {
-          // The images of the basis vectors are orthogonal.
-          if (this.isRadial()) {
-            // If the images of the basis vectors are a square then the
-            // circles are transformed to circles and we can use a gradient
-            // directly.
-            if (Math.abs(n1 - n2) < precision) {
-              return this._createGradient(ctx, transf);
-            }
-          } else {
-            // The rectangles are transformed to rectangles and we can use a
-            // gradient directly.
+        if (!this.isRadial()) {
+          return this._createGradient(ctx, transf);
+        }
+        if (this.isOriginBased()) {
+          // Circles stay circles only under a similarity.
+          const precision = 1e-3;
+          const n1 = Math.hypot(transf[0], transf[1]);
+          const n2 = Math.hypot(transf[2], transf[3]);
+          const ps =
+            (transf[0] * transf[2] + transf[1] * transf[3]) / (n1 * n2);
+          if (
+            Math.abs(ps) < precision &&
+            Math.abs(n1 - n2) < precision * Math.max(n1, n2)
+          ) {
             return this._createGradient(ctx, transf);
           }
         }
@@ -334,8 +348,8 @@ function drawTriangle(data, context, p1, p2, p3, c1, c2, c3) {
     c3g = colors[c3 * 4 + 1],
     c3b = colors[c3 * 4 + 2];
 
-  const minY = Math.round(y1),
-    maxY = Math.round(y3);
+  const minY = Math.max(0, Math.round(y1)),
+    maxY = Math.min(data.height - 1, Math.round(y3));
   let xa, car, cag, cab;
   let xb, cbr, cbg, cbb;
   for (let y = minY; y <= maxY; y++) {
@@ -372,11 +386,12 @@ function drawTriangle(data, context, p1, p2, p3, c1, c2, c3) {
     cbr = c1r - (c1r - c3r) * k;
     cbg = c1g - (c1g - c3g) * k;
     cbb = c1b - (c1b - c3b) * k;
-    const x1_ = Math.round(Math.min(xa, xb));
-    const x2_ = Math.round(Math.max(xa, xb));
-    let j = rowSize * y + x1_ * 4;
-    for (let x = x1_; x <= x2_; x++) {
-      k = (xa - x) / (xa - xb);
+    const minX = Math.max(0, Math.round(Math.min(xa, xb)));
+    const maxX = Math.min(data.width - 1, Math.round(Math.max(xa, xb)));
+    const span = xa - xb;
+    let j = rowSize * y + minX * 4;
+    for (let x = minX; x <= maxX; x++) {
+      k = span ? (xa - x) / span : 0;
       if (k < 0) {
         k = 0;
       } else if (k > 1) {
@@ -399,17 +414,10 @@ class MeshShadingPattern extends BaseShadingPattern {
     this._bounds = IR[5];
     this._bbox = IR[6];
     this._background = IR[7];
-    // Pre-compile the mesh pipeline now that we know GPU-renderable content
-    // is present; no-op if the GPU is not available or already compiled.
-    loadMeshShader();
   }
 
-  _createMeshCanvas(
-    combinedScale,
-    backgroundColor,
-    canvasFactory,
-    transferMaps = null
-  ) {
+  _createMeshCanvas(combinedScale, backgroundColor, owner) {
+    const { canvasFactory, enableWebGPU } = owner;
     // we will increase scale on some weird factor to let antialiasing take
     // care of "rough" edges
     const EXPECTED_SCALE = 1.1;
@@ -452,26 +460,19 @@ class MeshShadingPattern extends BaseShadingPattern {
     const paddedHeight = height + BORDER_SIZE * 2;
     const tmpCanvas = canvasFactory.create(paddedWidth, paddedHeight);
 
-    // Use the GPU path when there are more than 16 triangles (> 48 vertices).
-    // With small meshes the GPU overhead is significant and the CPU path is
-    // faster. The texture has to move from the GPU to the main thread and it's
-    // costly. So it's frequent to have a lot of mesh-based shading patterns
-    // when rendering some 3D surfaces (see bug 2030745).
-    if (isGPUReady() && this._vertexCount > 48) {
-      tmpCanvas.context.drawImage(
-        drawMeshWithGPU(
-          this._posData,
-          this._colData,
+    const bitmap = enableWebGPU
+      ? drawMeshWithGPU(
           this._vertexCount,
           context,
           backgroundColor,
           paddedWidth,
           paddedHeight,
           BORDER_SIZE
-        ),
-        0,
-        0
-      );
+        )
+      : null;
+    if (bitmap) {
+      tmpCanvas.context.drawImage(bitmap, 0, 0);
+      bitmap.close();
     } else {
       const data = tmpCanvas.context.createImageData(width, height);
       if (backgroundColor) {
@@ -489,7 +490,7 @@ class MeshShadingPattern extends BaseShadingPattern {
       tmpCanvas.context.putImageData(data, BORDER_SIZE, BORDER_SIZE);
     }
     // Filter the raster when using the software fallback.
-    transferMaps?.applyToCanvas(tmpCanvas.context);
+    owner.current.transferMapsFallback?.applyToCanvas(tmpCanvas.context);
 
     return {
       canvas: tmpCanvas.canvas,
@@ -525,8 +526,7 @@ class MeshShadingPattern extends BaseShadingPattern {
     const temporaryPatternCanvas = this._createMeshCanvas(
       scale,
       pathType === PathType.SHADING ? null : this._background,
-      owner.canvasFactory,
-      owner.current.transferMapsFallback
+      owner
     );
 
     if (pathType !== PathType.SHADING) {

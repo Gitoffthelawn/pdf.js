@@ -35,11 +35,17 @@ import {
 import {
   assemblePdf,
   buildGetDocumentParams,
+  buildSinglePagePdf,
+  buildTextPdf,
+  buildToUnicodeTextPdf,
+  buildVerticalTextPdf,
   CMAP_URL,
   DefaultBinaryDataFactory,
   DefaultFileReaderFactory,
   getCrossOriginHostname,
+  ICC_URL,
   STANDARD_FONT_DATA_URL,
+  streamObject,
   TEST_PDFS_PATH,
   TestPdfsServer,
   WASM_URL,
@@ -58,7 +64,7 @@ import { Lexer, Parser } from "../../src/core/parser.js";
 import { AutoPrintRegExp } from "../../web/ui_utils.js";
 import { CipherTransformFactory } from "../../src/core/crypto.js";
 import { fetchData as fetchDataDOM } from "../../src/display/dom_utils.js";
-import { FontRendererFactory } from "../../src/core/font_renderer.js";
+import { FontTestData } from "./font_test_utils.js";
 import { GlobalImageCache } from "../../src/core/image_utils.js";
 import { GlobalWorkerOptions } from "../../src/display/worker_options.js";
 import { MessageHandler } from "../../src/shared/message_handler.js";
@@ -66,6 +72,7 @@ import { Metadata } from "../../src/display/metadata.js";
 import { PageViewport } from "../../src/display/page_viewport.js";
 import { RenderingCancelledException } from "../../src/display/display_utils.js";
 import { StringStream } from "../../src/core/stream.js";
+import { stringToUTF16HexString } from "../../src/core/string_utils.js";
 
 const RENDERER_SRC = "../../build/generic/build/pdf.renderer.mjs";
 const WORKER_SRC = "../../build/generic/build/pdf.worker.mjs";
@@ -114,23 +121,19 @@ describe("api", function () {
   }
 
   function buildSharedImageResourcePdf() {
-    const streamObject = (num, dict, data) =>
-      `${num} 0 obj\n<< ${dict} /Length ${data.length} >>\n` +
-      `stream\n${data}\nendstream\nendobj\n`;
-    return assemblePdf([
-      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] " +
+    return buildSinglePagePdf(
+      "/MediaBox [0 0 10 10] " +
         "/Resources << /XObject << /Im0 4 0 R /Im1 4 0 R >> >> " +
-        "/Contents 5 0 R >>\nendobj\n",
-      streamObject(
-        4,
-        "/Type /XObject /Subtype /Image /Width 1 /Height 1 " +
-          "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode",
-        "FF0000>"
-      ),
-      streamObject(5, "", "q 10 0 0 10 0 0 cm /Im0 Do Q"),
-    ]);
+        "/Contents 5 0 R",
+      [
+        streamObject(
+          "FF0000>",
+          "/Type /XObject /Subtype /Image /Width 1 /Height 1 " +
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode"
+        ),
+        streamObject("q 10 0 0 10 0 0 cm /Im0 Do Q"),
+      ]
+    );
   }
 
   function buildGeneratedAppearancePdf(pageContents = null) {
@@ -170,11 +173,25 @@ describe("api", function () {
     return assemblePdf(objects);
   }
 
-  function buildEmptyPagePdf() {
+  function actualTextEntry(text) {
+    return `/ActualText <FEFF${stringToUTF16HexString(text)}>`;
+  }
+
+  function showActualText(text, operators) {
+    return `/Span << ${actualTextEntry(text)} >> BDC ${operators} EMC`;
+  }
+
+  function buildEmptyPagePdf(numPages = 1) {
+    // Object 0 is reserved, and objects 1 and 2 are the catalog and page tree.
+    const pageRefs = Array.from({ length: numPages }, (_, i) => i + 3);
+    const kids = pageRefs.map(ref => `${ref} 0 R`).join(" ");
     return assemblePdf([
       "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n",
+      `2 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${numPages} >>\nendobj\n`,
+      ...pageRefs.map(
+        ref =>
+          `${ref} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n`
+      ),
     ]);
   }
 
@@ -827,21 +844,15 @@ describe("api", function () {
       const loadingTask2 = getDocument(
         buildGetDocumentParams("poppler-85140-0.pdf")
       );
-      const loadingTask3 = getDocument(
-        buildGetDocumentParams("poppler-85140-0.pdf", { stopAtErrors: true })
-      );
 
       expect(loadingTask1).toBeInstanceOf(PDFDocumentLoadingTask);
       expect(loadingTask2).toBeInstanceOf(PDFDocumentLoadingTask);
-      expect(loadingTask3).toBeInstanceOf(PDFDocumentLoadingTask);
 
       const pdfDocument1 = await loadingTask1.promise;
       const pdfDocument2 = await loadingTask2.promise;
-      const pdfDocument3 = await loadingTask3.promise;
 
       expect(pdfDocument1.numPages).toEqual(1);
       expect(pdfDocument2.numPages).toEqual(1);
-      expect(pdfDocument3.numPages).toEqual(1);
 
       const pageA = await pdfDocument1.getPage(1);
       expect(pageA).toBeInstanceOf(PDFPageProxy);
@@ -861,21 +872,7 @@ describe("api", function () {
       expect(opListB.lastChunk).toBeTrue();
       expect(opListB.separateAnnots).toBeNull();
 
-      try {
-        await pdfDocument3.getPage(1);
-
-        // Shouldn't get here.
-        expect(false).toBeTrue();
-      } catch (reason) {
-        expect(reason).toBeInstanceOf(UnknownErrorException);
-        expect(reason.message).toEqual("Bad (uncompressed) XRef entry: 3R");
-      }
-
-      await Promise.all([
-        loadingTask1.destroy(),
-        loadingTask2.destroy(),
-        loadingTask3.destroy(),
-      ]);
+      await Promise.all([loadingTask1.destroy(), loadingTask2.destroy()]);
     });
 
     it("creates pdf doc from PDF files, with /Pages tree without /Kids array", async function () {
@@ -1798,9 +1795,44 @@ describe("api", function () {
       const pdfDoc = await loadingTask.promise;
 
       expect(pdfDoc.loadingParams).toEqual({
+        debugTextLayerFonts: false,
         disableAutoFetch: true,
         enableXfa: true,
       });
+
+      await loadingTask.destroy();
+    });
+
+    it("recovers a broken cross-reference to an XFA packet", async function () {
+      const xdp = `
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+  <template xmlns="http://www.xfa.org/schema/xfa-template/3.3">
+    <subform>
+      <pageSet>
+        <pageArea>
+          <contentArea w="96pt" h="96pt"/>
+          <medium short="96pt" long="96pt"/>
+        </pageArea>
+      </pageSet>
+      <draw w="48pt" h="24pt"><value><text>XFA</text></value></draw>
+    </subform>
+  </template>
+</xdp:xdp>`;
+      const pdf = assemblePdf([
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /NeedsRendering true " +
+          "/AcroForm << /XFA [(xdp:xdp) 4 0 R] >> >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n",
+        `4 0 obj\n<< /Length ${xdp.length} >>\nstream\n${xdp}\nendstream\nendobj\n`,
+      ]);
+      // Point the last xref entry to the catalog instead of the XFA packet.
+      const data = stringToBytes(
+        bytesToString(pdf).replace(/\d{10}(?= 00000 n \ntrailer)/, "0000000009")
+      );
+      const loadingTask = getDocument({ data, enableXfa: true });
+      const doc = await loadingTask.promise;
+      expect(doc.isPureXfa).toBeTrue();
+      expect(doc.numPages).toEqual(1);
 
       await loadingTask.destroy();
     });
@@ -3171,6 +3203,20 @@ describe("api", function () {
       await loadingTask.destroy();
     });
 
+    it("snapshots layer visibility for printing (bug 2099520)", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("bug2099520.pdf"));
+      const pdfDoc = await loadingTask.promise;
+      const config = await pdfDoc.getOptionalContentConfig();
+      const [id] = config.getOrder();
+      config.setVisibility(id, false);
+      const printConfig = config.getPrintConfig();
+
+      config.setVisibility(id, true);
+      expect(printConfig.getGroup(id).visible).toBeFalse();
+
+      await loadingTask.destroy();
+    });
+
     it("gets non-existent permissions", async function () {
       const permissions = await pdfDocument.getPermissions();
       expect(permissions).toBeNull();
@@ -3540,7 +3586,7 @@ describe("api", function () {
           `stream\n${content}\nendstream\nendobj\n`,
       ]);
 
-      let loadingTask = getDocument({ data: buildEmptyPagePdf() });
+      let loadingTask = getDocument({ data: buildSinglePagePdf() });
       let pdfDoc = await loadingTask.promise;
       pdfDoc.annotationStorage.setValue("pdfjs_internal_editor_0", {
         annotationType: AnnotationEditorType.FREETEXT,
@@ -3568,7 +3614,7 @@ describe("api", function () {
     });
 
     it("embeds externally generated FreeText appearances sharing their font", async function () {
-      let loadingTask = getDocument({ data: buildEmptyPagePdf() });
+      let loadingTask = getDocument({ data: buildSinglePagePdf() });
       let pdfDoc = await loadingTask.promise;
       for (let i = 0; i < 2; i++) {
         pdfDoc.annotationStorage.setValue(`pdfjs_internal_editor_${i}`, {
@@ -3767,7 +3813,7 @@ describe("api", function () {
         "72R",
         "75R",
         "78R",
-        "140R",
+        "139R",
       ]);
 
       await loadingTask.destroy();
@@ -4678,7 +4724,148 @@ describe("api", function () {
     });
   });
 
+  describe("CMYK profiles", function () {
+    const CMYK_PROFILE = "CGATS001Compat-v2-micro.icc";
+    const loadingTasks = [];
+    let worker;
+
+    beforeEach(function () {
+      worker = new PDFWorker({ name: "CMYKProfiles" });
+    });
+
+    afterEach(async function () {
+      await Promise.all(loadingTasks.splice(0).map(task => task.destroy()));
+      worker.destroy();
+    });
+
+    async function loadPage(params) {
+      const task = getDocument({
+        data: buildSinglePagePdf(
+          "/MediaBox [0 0 10 10] /Contents 4 0 R /Annots [5 0 R]",
+          [
+            streamObject("1 0 0 0 k 0 0 10 10 re f 0 1 0 0 K 0 0 10 10 re S"),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Field) " +
+              "/Rect [0 0 10 10] /C [1 0 0 0] /DA (/Helv 8 Tf 0 1 0 0 k) >>",
+          ]
+        ),
+        iccUrl: ICC_URL,
+        wasmUrl: WASM_URL,
+        useWorkerFetch: false,
+        worker,
+        ...params,
+      });
+      loadingTasks.push(task);
+      return (await task.promise).getPage(1);
+    }
+
+    it("loads the CMYK profile once on demand through the binary data factory", async function () {
+      const fetch = spyOn(
+        DefaultBinaryDataFactory.prototype,
+        "fetch"
+      ).and.callThrough();
+      const getProfileRequests = () =>
+        fetch.calls
+          .allArgs()
+          .flat()
+          .filter(({ kind }) => kind === "iccUrl");
+      const page = await loadPage();
+      expect(getProfileRequests()).toEqual([]);
+
+      const [{ fnArray, argsArray }, [annotation]] = await Promise.all([
+        page.getOperatorList(),
+        page.getAnnotations(),
+      ]);
+      expect(getProfileRequests()).toEqual([
+        { kind: "iccUrl", filename: CMYK_PROFILE },
+      ]);
+      expect(fnArray.slice(0, 4)).toEqual([
+        OPS.setFillRGBColor,
+        OPS.constructPath,
+        OPS.setStrokeRGBColor,
+        OPS.constructPath,
+      ]);
+      expect(argsArray[0]).toEqual(["#00adef"]);
+      expect(argsArray[2]).toEqual(["#ea028c"]);
+      expect(annotation.color).toEqual(new Uint8ClampedArray([0, 173, 239]));
+      expect(annotation.defaultAppearanceData.fontColor).toEqual(
+        new Uint8ClampedArray([234, 2, 140])
+      );
+    });
+
+    it("keeps the CMYK fallback when another document in the worker loads a profile", async function () {
+      const withoutProfile = await loadPage({ iccUrl: null });
+      const [annotation] = await withoutProfile.getAnnotations();
+      expect(annotation.color).toEqual(new Uint8ClampedArray([0, 185, 242]));
+
+      const withProfile = await loadPage();
+      const profileOps = await withProfile.getOperatorList();
+      expect(profileOps.argsArray[0]).toEqual(["#00adef"]);
+
+      const fallbackOps = await withoutProfile.getOperatorList();
+      expect(fallbackOps.argsArray[0]).toEqual(["#00b9f2"]);
+
+      const laterPage = await loadPage({ iccUrl: null });
+      const laterOps = await laterPage.getOperatorList();
+      expect(laterOps.argsArray[0]).toEqual(["#00b9f2"]);
+    });
+
+    it("uses the binary data factory by default when iccUrl is missing", async function () {
+      if (isNodeJS) {
+        pending("Worker fetching is disabled by default in Node.js.");
+      }
+      const fetch = spyOn(
+        DefaultBinaryDataFactory.prototype,
+        "fetch"
+      ).and.callThrough();
+      const page = await loadPage({
+        cMapUrl: CMAP_URL,
+        standardFontDataUrl: STANDARD_FONT_DATA_URL,
+        iccUrl: null,
+        useWorkerFetch: undefined,
+      });
+      const { argsArray } = await page.getOperatorList();
+      expect(argsArray[0]).toEqual(["#00b9f2"]);
+      expect(fetch).toHaveBeenCalledWith({
+        kind: "iccUrl",
+        filename: CMYK_PROFILE,
+      });
+    });
+
+    it("keeps the ICCBased fallback when another document in the worker loads qcms", async function () {
+      const profile = await new DefaultBinaryDataFactory({
+        iccUrl: ICC_URL,
+      }).fetch({ kind: "iccUrl", filename: CMYK_PROFILE });
+      const withoutQcms = await loadPage({
+        data: buildSinglePagePdf(
+          "/MediaBox [0 0 10 10] /Contents 4 0 R " +
+            "/Resources << /ColorSpace << /CS0 [/ICCBased 5 0 R] >> >>",
+          [
+            streamObject("/CS0 cs 1 0 0 0 sc 0 0 10 10 re f"),
+            streamObject(bytesToString(profile), "/N 4"),
+          ]
+        ),
+        useWorkerFetch: true,
+        wasmUrl: null,
+      });
+      // The intents differ, hence the color space is parsed twice.
+      const getColor = async annotationMode =>
+        (await withoutQcms.getOperatorList({ annotationMode })).argsArray[0];
+      expect(await getColor(AnnotationMode.DISABLE)).toEqual(["#00b9f2"]);
+
+      const withQcms = await loadPage();
+      const profileOps = await withQcms.getOperatorList();
+      expect(profileOps.argsArray[0]).toEqual(["#00adef"]);
+
+      expect(await getColor(AnnotationMode.ENABLE_FORMS)).toEqual(["#00b9f2"]);
+    });
+  });
+
   describe("Page", function () {
+    const textLayerOptions = { includeTextLayerFonts: true };
+    const unnormalizedTextLayerOptions = {
+      ...textLayerOptions,
+      enableNormalization: false,
+    };
     let pdfLoadingTask, pdfDocument, page;
 
     beforeAll(async function () {
@@ -5027,7 +5214,7 @@ describe("api", function () {
     it("gets text content", async function () {
       const { items, styles, lang } = await page.getTextContent();
 
-      expect(items.length).toEqual(15);
+      expect(items.length).toEqual(8);
       expect(Object.keys(styles).length).toEqual(5);
       expect(lang).toEqual("en");
 
@@ -5044,9 +5231,9 @@ page 1 / 3`);
       );
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
-      const { items, styles, lang } = await pdfPage.getTextContent({
-        disableNormalization: true,
-      });
+      const { items, styles, lang } = await pdfPage.getTextContent(
+        unnormalizedTextLayerOptions
+      );
       expect(items.length).toEqual(1);
       // Font name will be a random object id.
       const fontName = items[0].fontName;
@@ -5058,15 +5245,22 @@ page 1 / 3`);
         fontName,
         height: 18,
         str: "Issue 8276",
-        transform: [18, 0, 0, 18, 441.81, 708.4499999999999],
-        width: 77.49,
+        transform: new Float32Array([18, 0, 0, 18, 441.81, 708.45]),
+        width: jasmine.any(Number),
         hasEOL: false,
+        letterSpacing: 0,
+        wordSpacing: 0,
       });
+      expect(items[0].width).toBeCloseTo(77.49, 4);
       expect(styles[fontName]).toEqual({
         fontFamily: "serif",
         ascent: 0.683,
         descent: -0.217,
         vertical: false,
+        textLayerFont: jasmine.objectContaining({
+          name: jasmine.stringMatching(/^g_d\d+_tf\d+$/),
+          data: jasmine.any(Uint8Array),
+        }),
       });
 
       // Render the page to make sure that the font data is loaded so we can
@@ -5093,18 +5287,838 @@ page 1 / 3`);
       await loadingTask.destroy();
     });
 
+    it("gets text content, with the descriptor metrics of a font with wrong ones (issue 16839)", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("issue16839.pdf"));
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const { items, styles } = await pdfPage.getTextContent(textLayerOptions);
+
+      // The descent in the hhea table is positive and larger than ten ems.
+      const item = items.find(({ str }) => str.startsWith("Hybrid"));
+      const { ascent, descent } = styles[item.fontName];
+      expect(ascent).toBeCloseTo(0.765, 6);
+      expect(descent).toBeCloseTo(-0.207, 6);
+
+      // Hence the text layer font has the ascent of the descriptor.
+      expect(styles[item.fontName].textLayerFont.ascent).toBeCloseTo(
+        0.765 / 0.972,
+        6
+      );
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, without the fonts of the text layer by default", async function () {
+      const loadingTask = getDocument(tracemonkeyGetDocumentParams);
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const textLayerFields = [
+        "letterSpacing",
+        "wordSpacing",
+        "textLayerAdvance",
+        "textLayerLigature",
+        "textLayerStr",
+      ];
+
+      for (const enableNormalization of [true, false]) {
+        const options = { enableNormalization };
+        const text = await pdfPage.getTextContent(options);
+        const chunks = await Array.fromAsync(
+          pdfPage.streamTextContent(options)
+        );
+        expect(chunks).toEqual([text]);
+
+        const fitted = await pdfPage.getTextContent({
+          ...textLayerOptions,
+          ...options,
+        });
+        expect(mergeText(text.items)).toEqual(mergeText(fitted.items));
+        for (const style of Object.values(text.styles)) {
+          expect(style.textLayerFont).toBeUndefined();
+        }
+        for (const item of text.items) {
+          for (const field of textLayerFields) {
+            expect(item[field]).toBeUndefined();
+          }
+        }
+      }
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, with the fonts of the text layer", async function () {
+      const loadingTask = getDocument(tracemonkeyGetDocumentParams);
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+
+      const { items, styles } = await pdfPage.getTextContent(
+        unnormalizedTextLayerOptions
+      );
+      const item = items.find(({ str }) => str === "identi\ufb01es ");
+      const { textLayerFont } = styles[item.fontName];
+      expect(textLayerFont.name).toMatch(/^g_d\d+_tf\d+$/);
+      expect(textLayerFont.ascent).toBeGreaterThan(0.5);
+      expect(textLayerFont.ascent).toBeLessThan(0.95);
+
+      const font = new FontTestData(textLayerFont.data);
+      let advance = 0;
+      for (const char of item.str) {
+        advance += font.getAdvance(char.codePointAt(0));
+      }
+      const fontSize = Math.hypot(item.transform[2], item.transform[3]);
+      expect((advance / 1000 + item.wordSpacing) * fontSize).toBeCloseTo(
+        item.width,
+        0
+      );
+
+      await loadingTask.destroy();
+    });
+
+    it("positions text after an overprinted accent in the text layer", async function () {
+      const loadingTask = getDocument(tracemonkeyGetDocumentParams);
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(2);
+      const { items } = await pdfPage.getTextContent(
+        unnormalizedTextLayerOptions
+      );
+
+      const index = items.findIndex(({ str }) => str === "a na\u00a8");
+      const item = items[index + 1];
+      expect(item.str).toMatch(/^\u0131ve implementation, inner loops/);
+      expect(item.transform[4]).toBeCloseTo(69.6272, 4);
+      expect(item.letterSpacing).toBeDefined();
+      expect(items[index].hasEOL).toBeFalse();
+
+      await loadingTask.destroy();
+    });
+
+    describe("text layer extraction", function () {
+      let loadingTask;
+      async function loadPage(params, pageNumber = 1) {
+        loadingTask = getDocument(params);
+        return (await loadingTask.promise).getPage(pageNumber);
+      }
+
+      afterEach(async function () {
+        await loadingTask?.destroy();
+        loadingTask = null;
+      });
+
+      function loadTextPage(content, fontEntries) {
+        return loadPage({ data: buildTextPdf(content, { fontEntries }) });
+      }
+
+      async function expectText(content, expected, options) {
+        const pdfPage = await loadTextPage(content);
+        const { items } = await pdfPage.getTextContent(options);
+        expect(mergeText(items)).toBe(expected);
+      }
+
+      it("streams page and form text together in order", async function () {
+        const pdfPage = await loadPage({
+          data: buildSinglePagePdf(
+            "/MediaBox [0 0 100 100] /Contents 6 0 R " +
+              "/Resources << /Font << /F1 4 0 R >> /XObject << /X1 5 0 R >> >>",
+            [
+              "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+              streamObject(
+                "BT /F1 10 Tf 10 50 Td (Form) Tj ET",
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] " +
+                  "/Resources << /Font << /F1 4 0 R >> >>"
+              ),
+              streamObject(
+                "BT /F1 10 Tf 10 80 Td (Before) Tj ET /X1 Do " +
+                  "BT /F1 10 Tf 10 20 Td (After) Tj ET"
+              ),
+            ]
+          ),
+          standardFontDataUrl: STANDARD_FONT_DATA_URL,
+          wasmUrl: WASM_URL,
+        });
+
+        for (const includeTextLayerFonts of [false, true]) {
+          const chunks = await Array.fromAsync(
+            pdfPage.streamTextContent({ includeTextLayerFonts })
+          );
+          expect(
+            chunks.map(({ items }) => mergeText(items).replaceAll(/\s/g, ""))
+          ).toEqual(["BeforeFormAfter"]);
+        }
+      });
+
+      it("preserves letter-spaced words with a ToUnicode space (issue 22626)", async function () {
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("issue22626.pdf")
+        );
+        const { items } = await pdfPage.getTextContent();
+        expect(mergeText(items)).toEqual("TRACK TACK");
+      });
+
+      it("omits spaces where TJ cancels negative character spacing (issue 11306)", async function () {
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("issue11306.pdf"),
+          4
+        );
+        const { items } = await pdfPage.getTextContent();
+        expect(mergeText(items)).toContain("Young Lady, You're Scaring Me");
+      });
+
+      it("keeps a word gap with negative character spacing", async function () {
+        await expectText(
+          "BT /F1 12 Tf -1.2 Tc 10 150 Td [(AB) -250 (CD)] TJ ET",
+          "AB CD"
+        );
+      });
+
+      function fontEncoding(glyphs) {
+        const firstChar = 128;
+        const names = glyphs.map(glyph => glyph[0]);
+        const widths = glyphs.map(glyph => glyph[1]);
+        return (
+          `/FirstChar ${firstChar} /LastChar ${firstChar + names.length - 1} ` +
+          `/Widths [${widths.join(" ")}] /Encoding << /BaseEncoding /WinAnsiEncoding ` +
+          `/Differences [${firstChar} /${names.join(" /")}] >>`
+        );
+      }
+
+      function expectSpaceWidths(item, styles, widths) {
+        const { data, advanceScale } = styles[item.fontName].textLayerFont;
+        const font = new FontTestData(data);
+        const rendered = item.textLayerStr ?? item.str;
+        expect(rendered.replaceAll(/\s/gu, " ")).toBe(item.str);
+        const spaces = rendered.match(/\s/gu) ?? [];
+        expect(spaces.length).toBe(widths.length);
+        for (let i = 0; i < spaces.length; i++) {
+          const char = spaces[i];
+          const advance = font.getAdvance(char.codePointAt(0)) * advanceScale;
+          const spacing = char === " " ? item.wordSpacing * 1000 : 0;
+          expect(Math.abs(advance + spacing - widths[i])).toBeLessThan(3);
+        }
+      }
+
+      it("gets text content when an ExtGState re-sets the current font", async function () {
+        const content =
+          "/GS0 gs BT 10 150 Td (A) Tj ET /GS0 gs BT 10 120 Td (B) Tj ET";
+        const pdfPage = await loadPage({
+          data: buildSinglePagePdf(
+            "/MediaBox [0 0 200 200] /Contents 4 0 R " +
+              "/Resources << /ExtGState << /GS0 << /Font [5 0 R 12] >> >> >>",
+            [
+              streamObject(content),
+              "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            ]
+          ),
+        });
+
+        const { items } = await pdfPage.getTextContent();
+        expect(items.map(item => item.str)).toEqual(["A", "", "B"]);
+      });
+
+      it("fits alternate glyph widths for the same Unicode character", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td <808180818081> Tj 0 -30 Td <8283> Tj ET",
+          fontEncoding([
+            ["A", 500],
+            ["B", 550],
+            ["A", 600],
+            ["B", 450],
+          ])
+        );
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+        expect(items.map(item => item.str)).toEqual(["ABABAB", "A", "B"]);
+        const a = items[1],
+          b = items[2];
+        expect(a.width).toBeCloseTo(12);
+        expect(b.width).toBeCloseTo(9);
+        expect(a.textLayerAdvance).toBeCloseTo(0.5, 3);
+        expect(b.textLayerAdvance).toBeCloseTo(0.55, 3);
+      });
+
+      it("preserves glyph origins and spaces around a mapped ligature", async function () {
+        const pdfPage = await loadPage({
+          data: buildToUnicodeTextPdf("BT /F1 20 Tf 10 150 Td (A X B) Tj ET", [
+            ["X", "fi"],
+          ]),
+        });
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+        expect(mergeText(items)).toEqual("A fi B");
+        const ligature = items.find(
+          ({ textLayerLigature }) => textLayerLigature
+        );
+        expect(ligature.str).toBe("fi");
+        expect(ligature.transform[4]).toBeCloseTo(28.9, 2);
+        expect(ligature.textLayerAdvance * 20).toBeCloseTo(ligature.width, 2);
+      });
+
+      it("keeps gaps beside a mapped ligature out of kerning pairs", async function () {
+        // Different adjustments keep the gaps from being inferred as tracking.
+        const pdfPage = await loadPage({
+          data: buildToUnicodeTextPdf(
+            "BT /F1 20 Tf 10 150 Td [(B) 100 (X) 150 (A)] TJ ET",
+            [["X", "fi"]]
+          ),
+        });
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        const font = new FontTestData(
+          styles[items[0].fontName].textLayerFont.data
+        );
+        font.expectKerningPairs([]);
+      });
+
+      it("doesn't map a glyph drawing a digit", async function () {
+        const pdfPage = await loadPage({
+          data: buildToUnicodeTextPdf("BT /F1 20 Tf 10 150 Td (X) Tj ET", [
+            ["X", "a1"],
+          ]),
+        });
+        const { items } = await pdfPage.getTextContent();
+        const item = items.find(({ str }) => str);
+        expect(item.str).toBe("a1");
+        expect(item.textLayerLigature).toBeUndefined();
+        expect(item.textLayerAdvance).toBeUndefined();
+      });
+
+      it("replaces the glyphs of an ActualText sequence", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td (foo ) Tj " +
+            "/Span << /MCID 0 /ActualText (CDE) >> BDC [(A) -200 (B)] TJ EMC " +
+            "( bar) Tj ET"
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toEqual("foo CDE bar");
+
+        const { items: markedItems } = await pdfPage.getTextContent();
+        const start = markedItems.findIndex(
+          ({ type }) => type === "beginMarkedContentProps"
+        );
+        const end = markedItems.findIndex(
+          ({ type }, index) => index > start && type === "endMarkedContent"
+        );
+        expect(markedItems[start]?.id).toMatch(/_mc0$/);
+        expect(end).toBeGreaterThan(start);
+        expect(mergeText(markedItems.slice(start + 1, end)).trim()).toBe("CDE");
+        expect(mergeText(markedItems)).toBe("foo CDE bar");
+      });
+
+      it("fits single and multi-character replacements in a font used only by ActualText", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td " +
+            `${showActualText("CDE", "[(A) -200 (B)] TJ")} 0 -30 Td ` +
+            `${showActualText("C", "(A) Tj")} ET`
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        const [ligature, replacement] = items.filter(({ str }) => str);
+        expect(ligature.str).toBe("CDE");
+        expect(ligature.width).toBeCloseTo(30.68, 2);
+        expect(ligature.textLayerLigature).toBeDefined();
+        expect(ligature.textLayerAdvance * 20).toBeCloseTo(ligature.width, 2);
+
+        expect(replacement.str).toBe("C");
+        expect(replacement.width).toBeCloseTo(13.34, 2);
+        const { data, advanceScale } =
+          styles[replacement.fontName].textLayerFont;
+        const font = new FontTestData(data);
+        expect(
+          (font.getAdvance(replacement.str.codePointAt(0)) *
+            advanceScale *
+            20) /
+            1000
+        ).toBeCloseTo(replacement.width, 2);
+      });
+
+      it("keeps the spaces out of a one-character ActualText", async function () {
+        // X draws " ." like a leader dot, which gives a " ." kerning pair.
+        const pdfPage = await loadPage({
+          data: buildToUnicodeTextPdf(
+            "BT /F1 20 Tf 10 150 Td (X X) Tj 0 -30 Td " +
+              "/Span << /ActualText (.) >> BDC (B) Tj EMC ( ) Tj " +
+              "/Span << /ActualText (.) >> BDC (B) Tj EMC ET",
+            [["X", " ."]]
+          ),
+        });
+
+        const { items } = await pdfPage.getTextContent();
+        const leaders = items.filter(item => item.transform?.[5] === 120);
+        expect(leaders.map(({ str }) => str)).toEqual([".", " ", "."]);
+        expect(leaders[2].width).toBeCloseTo(13.34, 2);
+        expect(leaders[2].letterSpacing).toBeUndefined();
+      });
+
+      it("projects the source glyphs onto the ActualText baseline", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td /Span << /ActualText (XY) >> BDC " +
+            "(A) Tj 0.6 0.8 -0.8 0.6 24 150 Tm (B) Tj EMC ET"
+        );
+
+        const { items } = await pdfPage.getTextContent();
+        const item = items.find(({ str }) => str === "XY");
+        expect(item.width).toBeCloseTo(22.004, 3);
+      });
+
+      it("keeps a hyphen replaced by a soft hyphen at a line end", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td (Mitarbei) Tj " +
+            `${showActualText("\u00ad", "(-) Tj")} 0 -30 Td (terinnen) Tj ET`
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toEqual("Mitarbei-\nterinnen");
+      });
+
+      it("reads the replacement and MCID from named marked-content properties", async function () {
+        const text = "אב12";
+        const pdfPage = await loadPage({
+          data: buildTextPdf(
+            "BT /F1 20 Tf 10 150 Td /Span /P0 BDC (AB) Tj EMC ET",
+            {
+              resources: `/Properties << /P0 << /MCID 0 ${actualTextEntry(text)} >> >>`,
+            }
+          ),
+        });
+
+        const {
+          items: [begin, item, end],
+        } = await pdfPage.getTextContent();
+        expect(begin.id).toMatch(/_mc0$/);
+        expect(item.str).toBe(text);
+        expect(item.dir).toBe("rtl");
+        expect(end.type).toBe("endMarkedContent");
+      });
+
+      it("keeps the spaces and line breaks around an empty ActualText", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td (foo ) Tj " +
+            `${showActualText("", "(hidden) Tj")} ( bar) Tj 0 -30 Td ` +
+            `${showActualText("", "(line) Tj")} 0 -30 Td (two) Tj ET`
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toEqual("foo bar\ntwo");
+      });
+
+      it("replaces the line breaks of an ActualText with spaces", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td " +
+            `${showActualText("a\r\nb\u2028c\u0085d\u2029e", "(ab) Tj")} ET`
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toBe("a b c d e");
+      });
+
+      it("replaces the tabs and removes the other control characters of an ActualText", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td (foo) Tj " +
+            `${showActualText("\x07", "(X) Tj")} 0 -30 Td ` +
+            `${showActualText("b\x07", "(Y) Tj")} 0 -30 Td ` +
+            `${showActualText("\x07c\td", "(Z) Tj")} ET`
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toEqual("foo\nb\nc d");
+      });
+
+      it("uses a whitespace ActualText as a space", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td (Yes) Tj " +
+            `${showActualText("\t", "( ) Tj")} (No) Tj 0 -30 Td (Yes) Tj ` +
+            `${showActualText("\u2002", "(X) Tj")} (No) Tj ET`
+        );
+
+        const { items } = await pdfPage.getTextContent({
+          enableMarkedContent: false,
+        });
+        expect(mergeText(items)).toEqual("Yes No\nYes No");
+      });
+
+      it("keeps the text of a form XObject drawn in an ActualText", async function () {
+        const form = "BT /F1 20 Tf 10 150 Td (FORM) Tj ET";
+        const pdfPage = await loadPage({
+          data: buildTextPdf(showActualText("REPLACED", "/Fm Do"), {
+            resources: "/XObject << /Fm 6 0 R >>",
+            objects: [streamObject(form, "/Subtype /Form /BBox [0 0 200 200]")],
+          }),
+        });
+
+        const { items } = await pdfPage.getTextContent();
+        expect(mergeText(items)).toEqual("FORM");
+      });
+
+      it("kerns across a combining mark in the text layer", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td [(\\200\\201) 100 (\\202)] TJ ET",
+          fontEncoding([
+            ["A", 667],
+            ["acutecomb", 0],
+            ["V", 667],
+          ])
+        );
+
+        const { items, styles } = await pdfPage.getTextContent(
+          unnormalizedTextLayerOptions
+        );
+
+        expect(items.length).toBe(1);
+        const [item] = items;
+        expect(item.str).toEqual("A\u0301V");
+        expect(item.width).toBeCloseTo(24.68, 2);
+        expect(item.letterSpacing).toBe(0);
+        const font = new FontTestData(styles[item.fontName].textLayerFont.data);
+        font.expectKerningPairs([["A", "V", -100]]);
+      });
+
+      it("kerns RTL glyphs in visual order and exposes text in logical order", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td [(\\200) 100 (\\201\\200)] TJ " +
+            "0 -40 Td [(\\200) 100 (\\201)] TJ ET",
+          fontEncoding([
+            ["afii57664", 500],
+            ["afii57665", 500],
+          ])
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+
+        expect(
+          items.map(({ str, dir, letterSpacing }) => [str, dir, letterSpacing])
+        ).toEqual([
+          ["\u05d0\u05d1\u05d0", "rtl", 0],
+          ["\u05d1\u05d0", "rtl", 0],
+        ]);
+        const font = new FontTestData(
+          styles[items[0].fontName].textLayerFont.data
+        );
+        font.expectKerningPairs([["\u05d0", "\u05d1", -100]]);
+      });
+
+      it("breaks the line before lower text at the end of the stream", async function () {
+        await expectText(
+          "BT /F1 24 Tf 10 150 Td (A B) Tj " +
+            "/F1 12 Tf 1 0 0 1 150 127 Tm (C) Tj ET",
+          "A B\nC"
+        );
+      });
+
+      it("breaks the line before lower text followed by another line", async function () {
+        await expectText(
+          "BT /F1 24 Tf 10 150 Td (A B) Tj " +
+            "/F1 12 Tf 1 0 0 1 150 127 Tm (C D) Tj " +
+            "1 0 0 1 150 100 Tm (E) Tj ET",
+          "A B\nC D\nE"
+        );
+      });
+
+      it("breaks the line before lower text when the baseline is reflected", async function () {
+        await expectText(
+          "BT -100 Tz /F1 24 Tf 180 150 Td (A) Tj " +
+            "/F1 12 Tf 1 0 0 1 40 127 Tm (B) Tj ET",
+          "A\nB"
+        );
+      });
+
+      it("keeps lower text inline when the text returns to the baseline", async function () {
+        await expectText(
+          "BT /F1 24 Tf 10 150 Td (A) Tj " +
+            "/F1 8 Tf 1 0 0 1 30 140 Tm (i) Tj " +
+            "/F1 24 Tf 1 0 0 1 40 150 Tm (B) Tj ET",
+          "A i B"
+        );
+      });
+
+      it("keeps lower marked text inline", async function () {
+        await expectText(
+          "BT /F1 24 Tf 10 150 Td (A) Tj " +
+            "/F1 8 Tf 1 0 0 1 30 140 Tm " +
+            "/Span BMC (i) Tj EMC ".repeat(4) +
+            "/F1 24 Tf 1 0 0 1 45 150 Tm (B) Tj ET",
+          "A iiii B",
+          { enableMarkedContent: true }
+        );
+      });
+
+      it("keeps a superscript ending a line", async function () {
+        await expectText(
+          "BT /F1 12 Tf 10 150 Td (mc) Tj " +
+            "/F1 8 Tf 1 0 0 1 26 157 Tm (2) Tj " +
+            "/F1 12 Tf 1 0 0 1 10 136 Tm (D) Tj ET",
+          "mc2\nD"
+        );
+      });
+
+      it("keeps larger, lower text on the line", async function () {
+        await expectText(
+          "BT /F1 12 Tf 10 150 Td (A) Tj " +
+            "/F1 18 Tf 1 0 0 1 33 140 Tm (B) Tj ET",
+          "A B"
+        );
+      });
+
+      it("preserves a wide space between text on the same baseline", async function () {
+        await expectText(
+          "BT /F1 24 Tf 10 150 Td (A B) Tj " +
+            "/F1 12 Tf 1 0 0 1 150 150 Tm (C) Tj ET",
+          "A B C"
+        );
+      });
+
+      it("fits a trailing space without changing existing word gaps", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td [(A) -900 (B)] TJ " +
+            "0 -30 Td [(A) -250 (B) -900 (C)] TJ ET"
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        expect(items.map(item => item.str)).toEqual(["A ", "B", "A B ", "C"]);
+        function expectGapAt(i, widths) {
+          const { transform, width } = items[i];
+          expectSpaceWidths(items[i], styles, widths);
+          expect(transform[4] + width).toBeCloseTo(
+            items[i + 1].transform[4],
+            6
+          );
+        }
+        expectGapAt(0, [900]);
+        expectGapAt(2, [250, 900]);
+      });
+
+      it("gets text content, with the gaps as spaces in the fonts of the text layer", async function () {
+        const content =
+          "BT /F1 20 Tf 10 150 Td [(A) -300 (B) -300 (A) -400 (B)] TJ ET";
+        const pdfPage = await loadTextPage(content);
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.map(({ str }) => str).join("")).toEqual("A B A B");
+        // No space is drawn: the spaces get the median gap.
+        const font = new FontTestData(
+          styles[items[0].fontName].textLayerFont.data
+        );
+        expect(font.getAdvance(0x20)).toBeCloseTo(300, 0);
+        expect(font.getAdvance(0x41)).toBeCloseTo(667, 0);
+      });
+
+      it("fits exceptional word gaps with fixed-width spaces in the text layer", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 10 Tf 10 150 Td [(A ) -75 (B C D E F G H)] TJ ET"
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.map(item => item.str)).toEqual(["A B C D E F G H"]);
+        // Helvetica's 278-unit space has 75 extra units before B.
+        expectSpaceWidths(
+          items[0],
+          styles,
+          [353, 278, 278, 278, 278, 278, 278]
+        );
+      });
+
+      it("fits word gaps around symbols and fractions", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 10 Tf 10 150 Td [(20) -150 (\\260C) -250 (or) -150 (\\275)] TJ ET"
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.map(({ str }) => str)).toEqual(["20 °C or ½"]);
+        expectSpaceWidths(items[0], styles, [150, 250, 150]);
+      });
+
+      it("fits letter spacing around modifier and mathematical letters", async function () {
+        const pdfPage = await loadPage({
+          data: buildToUnicodeTextPdf(
+            "BT /F1 10 Tf 1 Tc 10 150 Td (kaQ X = H) Tj ET",
+            [
+              ["Q", "ː"],
+              ["X", "𝑥"],
+              ["H", "ℎ"],
+            ]
+          ),
+        });
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.map(({ str }) => str)).toEqual(["kaː 𝑥 = ℎ"]);
+        expect(items[0].letterSpacing).toBeCloseTo(0.1, 3);
+      });
+
+      it("splits a span with two letter spacings at a word boundary", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 8 Tf 10 150 Td (Lorem ipsum dolor sit ) Tj " +
+            "0.8 Tc (amet consectetur) Tj ET"
+        );
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+
+        expect(
+          items.map(({ str, letterSpacing }) => [str, letterSpacing])
+        ).toEqual([
+          ["Lorem ipsum dolor sit ", 0],
+          ["amet consectetur", jasmine.any(Number)],
+        ]);
+        expect(items[1].letterSpacing).toBeCloseTo(0.1, 3);
+      });
+
+      it("splits at wide gaps a span whose glyphs cannot be measured", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 10 Tf 10 150 Td [(Cell \\200x) -3000 (Other cell)] TJ ET",
+          "/Encoding << /BaseEncoding /WinAnsiEncoding " +
+            "/Differences [128 /acutecomb] >>"
+        );
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.map(item => item.str)).toEqual([
+          "Cell ́x",
+          " ",
+          "Other cell",
+        ]);
+      });
+
+      it("measures a split RTL span which cannot be fitted in visual order", async function () {
+        const widths = [250, ...new Array(95).fill(0), 500, 500, 0];
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td [(\\200) 100 (\\201) -3000 (\\200 \\202\\201)] TJ ET",
+          `/FirstChar 32 /LastChar 130 /Widths [${widths.join(" ")}] ` +
+            "/Encoding << /BaseEncoding /WinAnsiEncoding " +
+            "/Differences [128 /afii57664 /afii57665 /afii57799] >>"
+        );
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+
+        const item = items.find(({ str }) => str === "בא");
+        expect(item.letterSpacing).toBeUndefined();
+        // The kerned pair is 900 units wide.
+        expect(item.width).toBeCloseTo(18, 2);
+        expect(item.textLayerAdvance * 20).toBeCloseTo(18, 2);
+      });
+
+      it("gets text content, with the fonts of the text layer for a vertical text", async function () {
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("vertical.pdf", {
+            cMapUrl: CMAP_URL,
+            useWorkerFetch: false,
+          })
+        );
+
+        const { items, styles } = await pdfPage.getTextContent(
+          unnormalizedTextLayerOptions
+        );
+
+        const item = items.find(
+          ({ str }) => str === "\u3042\u3044\u3046\u3048\u304a"
+        );
+        const { vertical, textLayerFont } = styles[item.fontName];
+        expect(vertical).toBeTrue();
+        // Centered on the column, with the vertical advances.
+        expect(textLayerFont.ascent).toEqual(0.5);
+        expect(
+          new FontTestData(textLayerFont.data).getAdvance(0x3042)
+        ).toBeCloseTo(1000, 0);
+        expect(item.dir).toBe("ttb");
+        expect(item.letterSpacing).toBe(0);
+        expect(item.height).toBeCloseTo(
+          5 * Math.hypot(...item.transform.slice(2, 4)),
+          1
+        );
+      });
+
+      it("fits vertical character spacing and TJ gaps along the column", async function () {
+        const content =
+          "BT /F1 20 Tf 50 Tz -2 Tc 90 180 Td " +
+          "[<30423044> 350 <3046>] TJ " +
+          "0 1 -1 0 20 80 Tm [100 <3048304a> 800 <3042>] TJ ET";
+        const data = buildVerticalTextPdf(content);
+        const pdfPage = await loadPage({
+          data,
+          cMapUrl: CMAP_URL,
+          useWorkerFetch: false,
+        });
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+        expect(items.map(item => item.str)).toEqual([
+          "あい う",
+          "えお",
+          " ",
+          "あ",
+        ]);
+        const [first, rotated, space, last] = items;
+        expect(first.dir).toBe("ttb");
+        expect(first.hasEOL).toBeTrue();
+        expect(first.transform).toEqual(
+          new Float32Array([10, 0, 0, 20, 90, 180])
+        );
+        expect(first.width).toBe(10);
+        expect(first.height).toBeCloseTo(65, 6);
+        expect(first.letterSpacing).toBeCloseTo(0.1, 3);
+        expect(first.wordSpacing).toBeCloseTo(-0.55, 3);
+        expect(rotated.transform).toEqual(
+          new Float32Array([0, 10, -20, 0, 22, 80])
+        );
+        // The large TJ gap splits the rotated column at x = 60.
+        expect(rotated.height).toBeCloseTo(38, 6);
+        expect(space.dir).toBe("ttb");
+        expect(space.transform).toEqual(
+          new Float32Array([0, 10, -20, 0, 60, 80])
+        );
+        expect(space.height).toBeCloseTo(18, 6);
+        expect(last.transform).toEqual(
+          new Float32Array([0, 10, -20, 0, 78, 80])
+        );
+      });
+
+      it("provides the generated font advance for mirrored text", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf -1 0 0 1 150 150 Tm [(AB) 100 (C)] TJ ET"
+        );
+
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+
+        expect(items.length).toBe(1);
+        const [item] = items;
+        expect(item.str).toBe("CBA");
+        expect(item.textLayerAdvance * 20).toBeCloseTo(item.width, 1);
+        const font = new FontTestData(styles[item.fontName].textLayerFont.data);
+        font.expectKerningPairs([["C", "B", -100]]);
+      });
+    });
+
     it("gets text content, with no extra spaces (issue 13226)", async function () {
       const loadingTask = getDocument(buildGetDocumentParams("issue13226.pdf"));
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
       expect(text).toEqual(
         "Mitarbeiterinnen und Mitarbeiter arbeiten in über 100 Ländern engagiert im Dienste"
       );
+      const { items: textLayerItems } =
+        await pdfPage.getTextContent(textLayerOptions);
+      expect(mergeText(textLayerItems)).toEqual(text);
 
       await loadingTask.destroy();
     });
@@ -5118,7 +6132,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5132,7 +6146,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5150,7 +6164,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5163,16 +6177,18 @@ page 1 / 3`);
       const loadingTask = getDocument(buildGetDocumentParams("issue21890.pdf"));
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
-      const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
-      });
+      const { items } = await pdfPage.getTextContent(
+        unnormalizedTextLayerOptions
+      );
 
-      expect(items).toEqual([
-        jasmine.objectContaining({
-          str: "सप्रणाम",
-          width: 109.12,
-        }),
-      ]);
+      expect(items.map(({ str }) => str).join("")).toBe("सप्रणाम");
+      const ligature = items.find(({ str }) => str === "प्र");
+      expect(ligature.textLayerLigature).toBeDefined();
+      expect(ligature.width).toBeCloseTo(20.96, 4);
+      expect(items.reduce((sum, item) => sum + item.width, 0)).toBeCloseTo(
+        109.12,
+        4
+      );
 
       await loadingTask.destroy();
     });
@@ -5182,7 +6198,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5210,7 +6226,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5234,7 +6250,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5250,7 +6266,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5266,7 +6282,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5282,7 +6298,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("ABCD");
@@ -5297,7 +6313,7 @@ page 1 / 3`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual(`FOTBOLL.
@@ -5313,7 +6329,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("ABCD E");
@@ -5328,11 +6344,54 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
       expect(text).toEqual("AB CD");
+
+      const { items: fitted, styles } =
+        await pdfPage.getTextContent(textLayerOptions);
+      const { data, advanceScale, ascent } =
+        styles[fitted[0].fontName].textLayerFont;
+      // The rectangles extend from the baseline to the top of the font box.
+      expect(ascent).toBe(1);
+      expect(new FontTestData(data).getAdvance(0x41) * advanceScale).toBe(
+        80000
+      );
+
+      await loadingTask.destroy();
+    });
+
+    it("gets text content, with a Type3 inferred space in glyph advance units", async function () {
+      const loadingTask = getDocument(
+        buildGetDocumentParams("type3_space_gap.pdf")
+      );
+      const pdfDoc = await loadingTask.promise;
+      for (const [pageNumber, context, text, space] of [
+        [1, "tall glyph bounding box", "A B", 300],
+        [2, "page scale canceled by the text matrix", "A B", 500],
+        [3, "scale change before the preceding glyph", "AB A", 600],
+        [4, "scale change immediately before the gap", "A BA", 250],
+        [5, "scale change immediately after the gap", "A B\nA B", 300],
+        [6, "absolute positioning after a discarded move", "A B", 300],
+        [7, "spacing moves at different scales", "A B\nA B", 250],
+        [8, "next line", "A B", 250],
+        [9, "next line and show text", "A B", 250],
+        [10, "set spacing, move to next line and show text", "A B", 250],
+      ]) {
+        const pdfPage = await pdfDoc.getPage(pageNumber);
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        const font = new FontTestData(
+          styles[items[0].fontName].textLayerFont.data
+        );
+        expect(mergeText(items)).withContext(context).toEqual(text);
+        expect(font.getAdvance(0x41)).withContext(context).toBeCloseTo(800, 0);
+        expect(font.getAdvance(0x20))
+          .withContext(context)
+          .toBeCloseTo(space, 0);
+      }
 
       await loadingTask.destroy();
     });
@@ -5344,7 +6403,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("A B C");
@@ -5369,7 +6428,7 @@ ABCD E`);
       ]) {
         const pdfPage = await pdfDoc.getPage(pageNumber);
         const { items } = await pdfPage.getTextContent({
-          disableNormalization: true,
+          enableNormalization: false,
         });
 
         expect(mergeText(items)).withContext(context).toEqual(expected);
@@ -5388,7 +6447,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("UTR 50");
@@ -5403,7 +6462,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("AB C DE");
@@ -5418,7 +6477,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       expect(mergeText(items)).toEqual("AAA BBB CCC");
@@ -5450,7 +6509,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5471,7 +6530,7 @@ ABCD E`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       let { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       let text = mergeText(items);
       let expected = `Open Sans is a humanist sans serif typeface designed by Steve Matteson.
@@ -5486,9 +6545,7 @@ sources, for full support with Dvips.`;
 
       expect(text.includes(expected)).toBeTrue();
 
-      ({ items } = await pdfPage.getTextContent({
-        disableNormalization: false,
-      }));
+      ({ items } = await pdfPage.getTextContent());
       text = mergeText(items);
       expected = `Open Sans is a humanist sans serif typeface designed by Steve Matteson.
 Open Sans was designed with an upright stress, open forms and a neu-
@@ -5509,7 +6566,7 @@ sources, for full support with Dvips.`;
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5535,7 +6592,7 @@ sozialökonomische Gerechtigkeit.`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5558,7 +6615,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5576,7 +6633,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
       expect(text).toEqual("Hello world!");
@@ -5589,7 +6646,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(6);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5598,18 +6655,18 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       await loadingTask.destroy();
     });
 
-    it("gets text content with or without includeMarkedContent, and compare (issue 15094)", async function () {
+    it("gets text content with or without enableMarkedContent, and compare (issue 15094)", async function () {
       const loadingTask = getDocument(buildGetDocumentParams("pdf.pdf"));
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(568);
       let { items } = await pdfPage.getTextContent({
-        includeMarkedContent: false,
-        disableNormalization: true,
+        enableMarkedContent: false,
+        enableNormalization: false,
       });
       const textWithoutMC = mergeText(items);
       ({ items } = await pdfPage.getTextContent({
-        includeMarkedContent: true,
-        disableNormalization: true,
+        enableMarkedContent: true,
+        enableNormalization: false,
       }));
       const textWithMC = mergeText(items);
 
@@ -5624,9 +6681,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       );
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
-      const { items } = await pdfPage.getTextContent({
-        includeMarkedContent: true,
-      });
+      const { items } = await pdfPage.getTextContent();
 
       expect(items.map(item => item.id ?? item.type ?? item.str)).toEqual([
         "Hello, world!",
@@ -5652,8 +6707,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        includeMarkedContent: true,
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       const start = items.findIndex(item => item.id === "p3R_mc8");
@@ -5661,12 +6715,11 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
         (item, index) => index > start && item.type === "endMarkedContent"
       );
 
-      expect(items.slice(start + 1, end).map(item => item.str)).toEqual([
-        "",
+      expect(mergeText(items.slice(start + 1, end)).trim()).toEqual(
         "PDF/UA is not a separate file-format but simply a way to use the " +
-          "familiar PDF format invented by Adobe",
-        "Systems and now standardized as ISO 32000.[5]",
-      ]);
+          "familiar PDF format invented by Adobe\n" +
+          "Systems and now standardized as ISO 32000.[5]"
+      );
 
       await loadingTask.destroy();
     });
@@ -5681,7 +6734,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5700,7 +6753,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5713,9 +6766,9 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const loadingTask = getDocument(buildGetDocumentParams("issue16221.pdf"));
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
-      const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
-      });
+      const { items } = await pdfPage.getTextContent(
+        unnormalizedTextLayerOptions
+      );
 
       expect(items.map(i => i.str)).toEqual(["Hello ", "World"]);
 
@@ -5729,7 +6782,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
 
       // No item should carry a hasEOL flag between the superscript and the
@@ -5748,7 +6801,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5762,20 +6815,15 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
-      // The pdf has 3 different fonts but with the same underlying font data
-      // so we have finally one chunk.
-      expect(items).toEqual([
-        jasmine.objectContaining({
-          str: "ABCDEFGHI",
-          dir: "ltr",
-          width: 57.779999999999994,
-          height: 10,
-          transform: [10, 0, 0, 10, 100, 100],
-          hasEOL: false,
-        }),
+      expect(items.map(({ str }) => str)).toEqual(["ABC", "DEF", "GHI"]);
+      expect(items.map(({ transform }) => transform[4])).toEqual([
+        100, 120, 140,
       ]);
+      expect(items.every(({ hasEOL }) => !hasEOL)).toBeTrue();
+      expect(items[0].fontName).toBe(items[2].fontName);
+      expect(items[0].fontName).not.toBe(items[1].fontName);
       await loadingTask.destroy();
     });
 
@@ -5786,7 +6834,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
 
@@ -5802,7 +6850,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
       expect(text).toEqual("AA A");
@@ -5815,7 +6863,7 @@ Caron Broadcasting, Inc., an Ohio corporation (“Lessee”).`)
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
       const text = mergeText(items);
       expect(text)
@@ -5838,10 +6886,11 @@ have written that much by now. So, here’s to squashing bugs.`);
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent({
-        disableNormalization: true,
+        enableNormalization: false,
       });
+      // The text drawn with a zero font size is invisible.
       const text = mergeText(items);
-      expect(text).toEqual("hiddenVisible text");
+      expect(text).toEqual("Visible text");
 
       await loadingTask.destroy();
     });
@@ -5850,9 +6899,9 @@ have written that much by now. So, here’s to squashing bugs.`);
       const loadingTask = getDocument(buildGetDocumentParams("issue16880.pdf"));
       const pdfDoc = await loadingTask.promise;
       const pdfPage = await pdfDoc.getPage(1);
-      for (const disableNormalization of [false, true]) {
+      for (const enableNormalization of [true, false]) {
         const { items } = await pdfPage.getTextContent({
-          disableNormalization,
+          enableNormalization,
         });
         expect(mergeText(items)).toEqual("سلام کلاس لاله");
       }
@@ -5866,18 +6915,117 @@ have written that much by now. So, here’s to squashing bugs.`);
       const pdfPage = await pdfDoc.getPage(1);
       const { items } = await pdfPage.getTextContent();
       // The same Hebrew character sequence uses normal and mirrored text
-      // matrices; the mirrored run ends with an LRM (U+200E).
+      // matrices. The trailing LRM (U+200E) is outside the visible run.
       expect(items.map(({ str, dir }) => ({ str, dir }))).toEqual([
         { str: "רחאב", dir: "rtl" },
         { str: "באחר", dir: "rtl" },
       ]);
       const { transform, width } = items[1];
-      [20, 0, 0, 20, 145.52, 100].forEach((value, i) => {
+      expect(transform).toBeInstanceOf(Float32Array);
+      [20, 0, 0, 20, 156.64, 100].forEach((value, i) => {
         expect(transform[i]).toBeCloseTo(value, 2);
       });
-      expect(width).toBeCloseTo(54.48, 2);
+      expect(width).toBeCloseTo(43.36, 2);
 
       await loadingTask.destroy();
+    });
+
+    it("preserves text and inferred space positions across line moves", async function () {
+      const x = 10.125;
+      const loadingTask = getDocument({
+        data: buildSinglePagePdf(
+          "/MediaBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> >> " +
+            "/Contents 5 0 R",
+          [
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+            streamObject(
+              `BT /F1 10 Tf 1 0 0 1 ${x} 50 Tm (A) Tj 25 0 Td (B) Tj 25 0 Td (C) Tj ET`
+            ),
+          ]
+        ),
+        standardFontDataUrl: STANDARD_FONT_DATA_URL,
+        wasmUrl: WASM_URL,
+      });
+
+      const pdfPage = await (await loadingTask.promise).getPage(1);
+      const { items } = await pdfPage.getTextContent(textLayerOptions);
+      // The inferred spaces extend the spans up to the next glyph.
+      expect(
+        items.map(({ str, transform, width }) => [str, transform, width])
+      ).toEqual([
+        ["A ", new Float32Array([10, 0, 0, 10, x, 50]), 25],
+        ["B ", new Float32Array([10, 0, 0, 10, x + 25, 50]), 25],
+        ["C", new Float32Array([10, 0, 0, 10, x + 25 + 25, 50]), 6],
+      ]);
+
+      await loadingTask.destroy();
+    });
+
+    function getMirroringTestDocument(encoding, bfchars) {
+      const toUnicode =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n" +
+        "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n" +
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n" +
+        `${bfchars.length} beginbfchar\n${bfchars.join("\n")}\nendbfchar\n` +
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+      return getDocument({
+        data: buildSinglePagePdf(
+          "/MediaBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> >> " +
+            "/Contents 5 0 R",
+          [
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica " +
+              `${encoding} /ToUnicode 6 0 R >>`,
+            streamObject("BT /F1 12 Tf 10 50 Td <2941425D> Tj ET"),
+            streamObject(toUnicode),
+          ]
+        ),
+        standardFontDataUrl: STANDARD_FONT_DATA_URL,
+        wasmUrl: WASM_URL,
+      });
+    }
+
+    it("preserves mirrored ToUnicode mappings and mirrors the other glyphs", async function () {
+      // The ToUnicode map gives the mirror of ')', and ']' as is.
+      const loadingTask = getMirroringTestDocument(
+        "/Encoding << /BaseEncoding /WinAnsiEncoding " +
+          "/Differences [65 /afii57665 /afii57664] >>",
+        ["<29> <0028>", "<5D> <005D>"]
+      );
+      try {
+        const pdfPage = await (await loadingTask.promise).getPage(1);
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        expect(items.map(({ str, dir }) => ({ str, dir }))).toEqual([
+          { str: "[אב(", dir: "rtl" },
+        ]);
+        const [{ fontName, str, transform, width }] = items;
+        const font = new FontTestData(styles[fontName].textLayerFont.data);
+        const advance = Math.sumPrecise(
+          Array.from(str, char => font.getAdvance(char.codePointAt(0)))
+        );
+        expect((advance * transform[3]) / 1000).toBeCloseTo(width, 1);
+      } finally {
+        await loadingTask.destroy();
+      }
+    });
+
+    it("preserves mirrored ToUnicode mappings of a standard font without encoding", async function () {
+      // The glyph shapes come from the StandardEncoding of Helvetica.
+      const loadingTask = getMirroringTestDocument("", [
+        "<29> <0028>",
+        "<41> <05D1>",
+        "<42> <05D0>",
+        "<5D> <005D>",
+      ]);
+      try {
+        const pdfPage = await (await loadingTask.promise).getPage(1);
+        const { items } = await pdfPage.getTextContent();
+        expect(items.map(({ str, dir }) => ({ str, dir }))).toEqual([
+          { str: "[אב(", dir: "rtl" },
+        ]);
+      } finally {
+        await loadingTask.destroy();
+      }
     });
 
     it("gets empty structure tree", async function () {
@@ -6232,8 +7380,10 @@ have written that much by now. So, here’s to squashing bugs.`);
       const operatorList = await pdfPage.getOperatorList();
 
       const imgIndex = operatorList.fnArray.indexOf(OPS.paintImageXObject);
-      const imgArgs = operatorList.argsArray[imgIndex];
-      const { data } = pdfPage.objs.get(imgArgs[0]);
+      const [objId] = operatorList.argsArray[imgIndex];
+      const { data } = await new Promise((resolve, reject) => {
+        pdfPage.objs.get(objId, resolve, reject);
+      });
 
       expect(data).toBeInstanceOf(Uint8ClampedArray);
       expect(data.length).toEqual(90000);
@@ -6241,48 +7391,20 @@ have written that much by now. So, here’s to squashing bugs.`);
       await loadingTask.destroy();
     });
 
-    it(
-      "gets operatorList, from corrupt PDF file (issue 8702), " +
-        "with/without `stopAtErrors` set",
-      async function () {
-        const loadingTask1 = getDocument(
-          buildGetDocumentParams("issue8702.pdf", {
-            stopAtErrors: false, // The default value.
-          })
-        );
-        const loadingTask2 = getDocument(
-          buildGetDocumentParams("issue8702.pdf", {
-            stopAtErrors: true,
-          })
-        );
+    it("gets operatorList, from corrupt PDF file (issue 8702)", async function () {
+      const loadingTask = getDocument(buildGetDocumentParams("issue8702.pdf"));
 
-        const result1 = loadingTask1.promise.then(async pdfDoc => {
-          const pdfPage = await pdfDoc.getPage(1);
-          const opList = await pdfPage.getOperatorList();
+      const pdfDoc = await loadingTask.promise;
+      const pdfPage = await pdfDoc.getPage(1);
+      const opList = await pdfPage.getOperatorList();
 
-          expect(opList.fnArray.length).toBeGreaterThan(100);
-          expect(opList.argsArray.length).toBeGreaterThan(100);
-          expect(opList.lastChunk).toBeTrue();
-          expect(opList.separateAnnots).toBeNull();
+      expect(opList.fnArray.length).toBeGreaterThan(100);
+      expect(opList.argsArray.length).toBeGreaterThan(100);
+      expect(opList.lastChunk).toBeTrue();
+      expect(opList.separateAnnots).toBeNull();
 
-          await loadingTask1.destroy();
-        });
-
-        const result2 = loadingTask2.promise.then(async pdfDoc => {
-          const pdfPage = await pdfDoc.getPage(1);
-          const opList = await pdfPage.getOperatorList();
-
-          expect(opList.fnArray.length).toEqual(0);
-          expect(opList.argsArray.length).toEqual(0);
-          expect(opList.lastChunk).toBeTrue();
-          expect(opList.separateAnnots).toBeNull();
-
-          await loadingTask2.destroy();
-        });
-
-        await Promise.all([result1, result2]);
-      }
-    );
+      await loadingTask.destroy();
+    });
 
     it("gets operator list, from a PDF with a Form -> Form -> Pattern -> Form cycle", async function () {
       const loadingTask = getDocument(
@@ -7835,7 +8957,9 @@ have written that much by now. So, here’s to squashing bugs.`);
       // PDF document without any images, but with path-rendering.
       const loadingTask2 = getDocument(
         buildGetDocumentParams("clippath.pdf", {
+          useWasm: false,
           useWorkerFetch: false,
+          wasmUrl: null,
           worker,
         })
       );
@@ -8418,34 +9542,35 @@ have written that much by now. So, here’s to squashing bugs.`);
       return loadingTask;
     }
 
-    function buildFontPdf(fonts, content = "BT /F1 60 Tf 10 50 Td (A) Tj ET") {
-      return assemblePdf([
-        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] " +
-          "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\n" +
-          "endobj\n",
-        `4 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\n` +
-          "endstream\nendobj\n",
-        ...fonts.map((font, i) => `${i + 5} 0 obj\n${font}\nendobj\n`),
-      ]);
+    async function loadPage(params) {
+      const doc = await loadDocument(params).promise;
+      return doc.getPage(1);
     }
 
-    async function getFonts(pdfPage, { fnArray, argsArray }) {
-      const ids = new Set(
-        argsArray.filter((_, i) => fnArray[i] === OPS.setFont).map(([id]) => id)
+    function buildFontPdf(fonts, content = "BT /F1 60 Tf 10 50 Td (A) Tj ET") {
+      return buildSinglePagePdf(
+        "/MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R",
+        [streamObject(content), ...fonts]
       );
-      return new Map(
-        await Promise.all(
-          Array.from(
-            ids,
-            id =>
-              new Promise(resolve => {
-                pdfPage.commonObjs.get(id, font => resolve([id, font]));
-              })
-          )
-        )
-      );
+    }
+
+    async function getFonts(pdfPage, opList) {
+      const { fnArray, argsArray } =
+        opList ?? (await pdfPage.getOperatorList());
+      const fonts = new Map();
+      for (const [i, fn] of fnArray.entries()) {
+        if (fn !== OPS.setFont) {
+          continue;
+        }
+        const [id] = argsArray[i];
+        if (!fonts.has(id)) {
+          const font = await new Promise((resolve, reject) => {
+            pdfPage.commonObjs.get(id, resolve, reject);
+          });
+          fonts.set(id, font);
+        }
+      }
+      return fonts;
     }
 
     async function getGeneratedFonts(pdfPage, opList) {
@@ -8456,40 +9581,11 @@ have written that much by now. So, here’s to squashing bugs.`);
         .toArray();
     }
 
-    function readFontTables(data) {
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      const tables = new Map();
-      for (let i = 0, ii = view.getUint16(4); i < ii; i++) {
-        const tag = String.fromCharCode(
-          ...data.subarray(12 + 16 * i, 16 + 16 * i)
-        );
-        tables.set(tag, view.getUint32(20 + 16 * i));
-      }
-      return { view, tables };
-    }
-
-    function getGeneratedAdvance(data, codePoint) {
-      const { view, tables } = readFontTables(data);
-      const { cmap } = FontRendererFactory.create({ data });
-      const range = cmap.find(
-        ({ start, end }) => codePoint >= start && codePoint <= end
-      );
-      const glyphId =
-        ((range.ids?.[codePoint - range.start] ?? codePoint) + range.idDelta) &
-        0xffff;
-      const numberOfHMetrics = view.getUint16(tables.get("hhea") + 34);
-      const index = Math.min(glyphId, numberOfHMetrics - 1);
-      const advance = view.getUint16(tables.get("hmtx") + 4 * index);
-      return (advance * 1000) / view.getUint16(tables.get("head") + 18);
-    }
-
     it("draws the char code fallbacks of a generated standard font (issue 11915)", async function () {
-      const loadingTask = loadDocument(
-        buildGetDocumentParams("issue11915.pdf")
-      );
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const { fnArray, argsArray } = await pdfPage.getOperatorList();
-      const fonts = await getFonts(pdfPage, { fnArray, argsArray });
+      const pdfPage = await loadPage(buildGetDocumentParams("issue11915.pdf"));
+      const opList = await pdfPage.getOperatorList();
+      const { fnArray, argsArray } = opList;
+      const fonts = await getFonts(pdfPage, opList);
 
       const texts = new Map();
       let font = null;
@@ -8521,7 +9617,7 @@ have written that much by now. So, here’s to squashing bugs.`);
     });
 
     it("synthesizes the weight of a non-embedded black font", async function () {
-      const loadingTask = loadDocument({
+      const pdfPage = await loadPage({
         data: buildFontPdf(
           [
             "<< /Type /Font /Subtype /TrueType /BaseFont /ArialBlack /Encoding /WinAnsiEncoding >>",
@@ -8529,13 +9625,9 @@ have written that much by now. So, here’s to squashing bugs.`);
           "BT /F1 24 Tf 20 100 Td (lHI) Tj ET"
         ),
       });
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const [font] = await getGeneratedFonts(
-        pdfPage,
-        await pdfPage.getOperatorList()
-      );
-      const { view, tables } = readFontTables(font.data);
-      expect(view.getUint16(tables.get("OS/2") + 4)).toEqual(900);
+      const [font] = await getGeneratedFonts(pdfPage);
+      const { view, tables } = new FontTestData(font.data);
+      expect(view.getUint16(tables.get("OS/2").offset + 4)).toEqual(900);
     });
 
     const buildWidthsPdf = () =>
@@ -8545,42 +9637,97 @@ have written that much by now. So, here’s to squashing bugs.`);
       ]);
 
     it("generates a glyph for each width of a character", async function () {
-      const loadingTask = loadDocument({
+      const pdfPage = await loadPage({
         data: buildWidthsPdf(),
       });
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const { fnArray, argsArray } = await pdfPage.getOperatorList();
+      const opList = await pdfPage.getOperatorList();
+      const { fnArray, argsArray } = opList;
 
       const [glyph] = argsArray[fnArray.indexOf(OPS.showText)][0];
       expect(glyph.unicode).toEqual("A");
       expect(glyph.width).toEqual(500);
       expect(glyph.isInFont).toBeTrue();
-      const [font] = await getGeneratedFonts(pdfPage, { fnArray, argsArray });
+      const [font] = await getGeneratedFonts(pdfPage, opList);
       expect(
-        getGeneratedAdvance(font.data, glyph.fontChar.codePointAt(0))
+        new FontTestData(font.data).getAdvance(glyph.fontChar.codePointAt(0))
       ).toBeCloseTo(glyph.width, 0);
     });
 
     it("generates the natural width of a character with several widths, after the system fonts", async function () {
-      const loadingTask = loadDocument({
+      const pdfPage = await loadPage({
         data: buildWidthsPdf(),
+        // Exercise generation independently of installed fonts.
+        isOffscreenCanvasSupported: false,
         useSystemFonts: true,
         disableFontFace: false,
       });
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const [font] = await getGeneratedFonts(
-        pdfPage,
-        await pdfPage.getOperatorList()
-      );
+      const [font] = await getGeneratedFonts(pdfPage);
       expect(font.missingFile).toBeTrue();
       expect(font.systemFontInfo.css).toContain(
         `,"${font.generatedFontName}",sans-serif`
       );
-      expect(getGeneratedAdvance(font.data, 0x41)).toBeCloseTo(667, 0);
+      expect(new FontTestData(font.data).getAdvance(0x41)).toBeCloseTo(667, 0);
+    });
+
+    it("loads an optional font fallback on the first render after text extraction", async function () {
+      if (isNodeJS) {
+        pending("Requires browser font loading.");
+      }
+      const page = await loadPage({
+        // The zero-width space has no measurable fallback advance.
+        data: buildFontPdf([
+          "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica " +
+            "/Encoding << /Differences [66 /uni200B] >> >>",
+        ]),
+        useSystemFonts: true,
+        fontExtraProperties: false,
+      });
+      const add = spyOn(document.fonts, "add").and.callThrough();
+      await page.getTextContent();
+      expect(add).not.toHaveBeenCalled();
+
+      const viewport = page.getViewport({ scale: 1 });
+      const canvas = new OffscreenCanvas(viewport.width, viewport.height);
+      await page.render({ canvas, viewport }).promise;
+      const fonts = await getGeneratedFonts(page);
+      expect(fonts.length).toEqual(1);
+    });
+
+    it("generates and loads a system font fallback without the Font Loading API", async function () {
+      if (isNodeJS) {
+        pending("Requires browser CSS font loading.");
+      }
+      // Providing a style element forces PDF.js to use its CSS loading path.
+      const styleElement = document.createElement("style");
+      document.head.append(styleElement);
+      try {
+        const add = spyOn(document.fonts, "add").and.callThrough();
+        const page = await loadPage({
+          data: buildWidthsPdf(),
+          styleElement,
+          useSystemFonts: true,
+          isOffscreenCanvasSupported: true,
+          fontExtraProperties: false,
+        });
+        const viewport = page.getViewport({ scale: 1 });
+        const canvas = document.createElement("canvas");
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        await page.render({ canvas, viewport }).promise;
+
+        const [font] = await getGeneratedFonts(page);
+        expect(font.systemFontInfo).toBeTruthy();
+        expect(add).not.toHaveBeenCalled();
+        expect(
+          await document.fonts.load(`16px "${font.generatedFontName}"`)
+        ).toHaveSize(1);
+      } finally {
+        styleElement.remove();
+      }
     });
 
     it("generates a glyph for each width of the fallbacks of an Identity font", async function () {
-      const loadingTask = loadDocument({
+      const pdfPage = await loadPage({
         data: buildFontPdf(
           [
             "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
@@ -8591,8 +9738,8 @@ have written that much by now. So, here’s to squashing bugs.`);
           "BT /F1 60 Tf 10 50 Td <00C800C1> Tj ET"
         ),
       });
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const { fnArray, argsArray } = await pdfPage.getOperatorList();
+      const opList = await pdfPage.getOperatorList();
+      const { fnArray, argsArray } = opList;
 
       const [glyph200, glyph193] = argsArray[fnArray.indexOf(OPS.showText)][0];
       expect([glyph200.width, glyph193.width]).toEqual([600, 1000]);
@@ -8600,11 +9747,13 @@ have written that much by now. So, here’s to squashing bugs.`);
       expect(glyph200.fontChar).toEqual("Á");
       expect(glyph193.fontChar).not.toEqual(glyph200.fontChar);
       expect(glyph193.isInFont).toBeTrue();
-      const [font] = await getGeneratedFonts(pdfPage, { fnArray, argsArray });
+      const [font] = await getGeneratedFonts(pdfPage, opList);
+      const fontData = new FontTestData(font.data);
       for (const glyph of [glyph200, glyph193]) {
-        expect(
-          getGeneratedAdvance(font.data, glyph.fontChar.codePointAt(0))
-        ).toBeCloseTo(glyph.width, 0);
+        expect(fontData.getAdvance(glyph.fontChar.codePointAt(0))).toBeCloseTo(
+          glyph.width,
+          0
+        );
       }
     });
 
@@ -8622,17 +9771,13 @@ have written that much by now. So, here’s to squashing bugs.`);
         })
       );
       await loadingTask1.promise;
-      const loadingTask2 = loadDocument(
+      const pdfPage = await loadPage(
         buildGetDocumentParams("issue11915.pdf", {
           worker,
           useWorkerFetch: false,
         })
       );
-      const pdfPage = await (await loadingTask2.promise).getPage(1);
-      const fonts = await getGeneratedFonts(
-        pdfPage,
-        await pdfPage.getOperatorList()
-      );
+      const fonts = await getGeneratedFonts(pdfPage);
       expect(fonts.length).toEqual(5);
     });
 
@@ -8694,14 +9839,10 @@ have written that much by now. So, here’s to squashing bugs.`);
       await closedTask.destroy();
       loadingTasks.delete(closedTask);
 
-      const loadingTask = loadDocument(
+      const pdfPage = await loadPage(
         buildGetDocumentParams("issue11915.pdf", params)
       );
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const fonts = await getGeneratedFonts(
-        pdfPage,
-        await pdfPage.getOperatorList()
-      );
+      const fonts = await getGeneratedFonts(pdfPage);
       expect(fonts.length).toEqual(5);
     });
 
@@ -8714,7 +9855,7 @@ have written that much by now. So, here’s to squashing bugs.`);
           });
         }
       }
-      const loadingTask = loadDocument(
+      const pdfPage = await loadPage(
         buildGetDocumentParams("issue11915.pdf", {
           BinaryDataFactory: ResourceFactory,
           standardFontDataUrl: null,
@@ -8722,12 +9863,40 @@ have written that much by now. So, here’s to squashing bugs.`);
           useWorkerFetch: false,
         })
       );
-      const pdfPage = await (await loadingTask.promise).getPage(1);
-      const fonts = await getGeneratedFonts(
-        pdfPage,
-        await pdfPage.getOperatorList()
-      );
+      const fonts = await getGeneratedFonts(pdfPage);
       expect(fonts.length).toEqual(5);
+    });
+
+    it("restores the family name of a subsetted tricky font (issue 22550)", async function () {
+      function getMacFamilyName(data) {
+        const { view, tables } = new FontTestData(data);
+        const start = tables.get("name").offset;
+        const stringsStart = start + view.getUint16(start + 4);
+        for (let i = 0, ii = view.getUint16(start + 2); i < ii; i++) {
+          const record = start + 6 + 12 * i;
+          if (
+            view.getUint16(record) === 1 &&
+            view.getUint16(record + 6) === 1
+          ) {
+            const offset = stringsStart + view.getUint16(record + 10);
+            return bytesToString(
+              data.subarray(offset, offset + view.getUint16(record + 8))
+            );
+          }
+        }
+        return null;
+      }
+
+      const pdfPage = await loadPage(buildGetDocumentParams("issue22550.pdf"));
+      const fonts = await getFonts(pdfPage);
+      const familyNames = Object.fromEntries(
+        fonts.values().map(({ name, data }) => [name, getMacFamilyName(data)])
+      );
+      expect(familyNames).toEqual({
+        "AAAAAB+___": "AAAAAB+___",
+        "AAAAAD+___": "DFKai-SB",
+        "AAAAAF+____": "AAAAAF+____",
+      });
     });
   });
 
@@ -8773,6 +9942,87 @@ deployment as easy as distributing a source ﬁle. They are used for
 small scripts as well as for`);
 
       await loadingTask.destroy();
+    });
+
+    async function expectHighlightedActualText(
+      text,
+      operators,
+      rect,
+      expected
+    ) {
+      const [x0, y0, x1, y1] = rect;
+      const loadingTask = getDocument({
+        data: buildTextPdf(
+          `BT /F1 20 Tf 10 150 Td ${showActualText(text, operators)} ET`,
+          {
+            pageEntries: "/Annots [6 0 R]",
+            objects: [
+              `<< /Type /Annot /Subtype /Highlight /Rect [${rect.join(" ")}] ` +
+                `/QuadPoints [${x0} ${y1} ${x1} ${y1} ${x0} ${y0} ${x1} ${y0}] >>`,
+            ],
+          }
+        ),
+      });
+      const page = await (await loadingTask.promise).getPage(1);
+      const [annot] = await page.getAnnotations();
+      expect(annot.overlaidText).toBe(expected);
+
+      await loadingTask.destroy();
+    }
+
+    it("should extract a narrow glyph of an ActualText under a highlight", async function () {
+      await expectHighlightedActualText(
+        "IW",
+        "(IW) Tj",
+        [9, 145, 15, 170],
+        "I"
+      );
+    });
+
+    it("should fit a highlighted ActualText when the glyph count differs", async function () {
+      await expectHighlightedActualText(
+        "XY",
+        "(ABCD) Tj",
+        [20, 145, 30, 170],
+        "X"
+      );
+    });
+
+    it("should extract a raised glyph of an ActualText under a highlight", async function () {
+      await expectHighlightedActualText(
+        "AB",
+        "(A) Tj 10 Ts (B) Tj",
+        [22, 158, 38, 185],
+        "B"
+      );
+    });
+
+    it("should extract a glyph of an ActualText on another line under a highlight", async function () {
+      await expectHighlightedActualText(
+        "AB",
+        "(A) Tj 0 -30 Td (B) Tj",
+        [9, 115, 25, 140],
+        "B"
+      );
+    });
+
+    it("should extract a digit of a mixed-direction ActualText under a highlight", async function () {
+      // The glyphs are drawn in visual order.
+      await expectHighlightedActualText(
+        "אב12",
+        "(12BA) Tj",
+        [9, 145, 20, 170],
+        "1"
+      );
+    });
+
+    it("should extract a glyph of an ActualText starting with a left-to-right letter under a highlight", async function () {
+      await expectHighlightedActualText(
+        "Aאב",
+        "(ABA) Tj",
+        [9, 145, 20, 170],
+        "A"
+      );
     });
 
     it("should avoid spurious spaces in overlaid text", async function () {
@@ -10023,8 +11273,7 @@ small scripts as well as for`);
             ? item.id
             : (item.str ?? null);
         let { items } = await pdfPage.getTextContent({
-          includeMarkedContent: true,
-          disableNormalization: true,
+          enableNormalization: false,
         });
         expect(items.map(filterItems)).toEqual([
           "p19R_mc0",
@@ -10075,8 +11324,7 @@ small scripts as well as for`);
         });
 
         ({ items } = await pdfPage.getTextContent({
-          includeMarkedContent: true,
-          disableNormalization: true,
+          enableNormalization: false,
         }));
         expect(items.map(filterItems)).toEqual([
           "p4R_mc0",
@@ -10117,8 +11365,7 @@ small scripts as well as for`);
         });
 
         ({ items } = await pdfPage.getTextContent({
-          includeMarkedContent: true,
-          disableNormalization: true,
+          enableNormalization: false,
         }));
         expect(items.map(filterItems)).toEqual([
           "p19R_mc0",
@@ -10261,6 +11508,73 @@ small scripts as well as for`);
         expect(mergeText(textItems).includes("3. Trace Trees")).toBeTrue();
 
         await loadingTask.destroy();
+      });
+
+      describe("FreeText appearances during extraction (bug 2094622)", function () {
+        const koreanText = "한글";
+        let loadingTask;
+
+        afterEach(async () => {
+          await loadingTask?.destroy();
+          loadingTask = undefined;
+        });
+
+        async function extractAnnotation(printToPDF) {
+          // With three pages, output font refs can collide with source pages.
+          loadingTask = getDocument({ data: buildEmptyPagePdf(3) });
+          const source = await loadingTask.promise;
+          for (const [pageIndex, value] of [koreanText, "Excluded"].entries()) {
+            source.annotationStorage.setValue(
+              `pdfjs_internal_editor_${pageIndex}`,
+              {
+                annotationType: AnnotationEditorType.FREETEXT,
+                rect: [12, 34, 56, 78],
+                rotation: 0,
+                fontSize: 10,
+                color: [0, 0, 0],
+                value,
+                pageIndex,
+              }
+            );
+          }
+          const data = await source.extractPages(
+            [{ document: null, includePages: [0] }],
+            null,
+            { printToPDF }
+          );
+          await loadingTask.destroy();
+
+          loadingTask = getDocument({ data });
+          const extracted = await loadingTask.promise;
+          expect(extracted.numPages).toBe(1);
+          const page = await extracted.getPage(1);
+          const annotations = await page.getAnnotations();
+          expect(annotations.length).toBe(1);
+          const [annotation] = annotations;
+          expect(annotation.contentsObj.str).toBe(koreanText);
+          return annotation;
+        }
+
+        it("embeds the platform appearance for the selected page", async function () {
+          const printToPDF = jasmine
+            .createSpy("printToPDF")
+            .and.returnValue(
+              buildGeneratedAppearancePdf([
+                "BT /F1 10 Tf 1 0 0 1 2 22 Tm (Generated appearance) Tj ET",
+              ])
+            );
+          const annotation = await extractAnnotation(printToPDF);
+          expect(printToPDF).toHaveBeenCalledOnceWith([
+            { data: jasmine.objectContaining({ text: koreanText }) },
+          ]);
+          expect(annotation.hasAppearance).toBeTrue();
+          expect(annotation.textContent).toEqual(["Generated appearance"]);
+        });
+
+        it("preserves unsupported text when no platform appearance is available", async function () {
+          const annotation = await extractAnnotation();
+          expect(annotation.hasAppearance).toBeFalse();
+        });
       });
 
       it("save an ink annotation on a cloned page", async function () {

@@ -34,6 +34,16 @@ import path from "path";
 
 const __dirname = import.meta.dirname;
 
+async function openLayersView(page) {
+  await showViewsManager(page);
+  await waitAndClick(page, "#viewsManagerSelectorButton");
+  await waitAndClick(page, "#layersViewMenu");
+
+  const selector = "#layersView input[type='checkbox']";
+  await page.waitForSelector(selector);
+  return page.$$(selector);
+}
+
 describe("PDF viewer", () => {
   describe("EFOpen attachments", () => {
     let pages;
@@ -111,7 +121,7 @@ describe("PDF viewer", () => {
       await closePages(pages);
     });
 
-    async function waitForTextAfterZoom(page, originX, originY, scale, text) {
+    async function zoomAt(page, point, scale) {
       const handlePromise = await createPromise(page, resolve => {
         const callback = e => {
           if (e.pageNumber === 2) {
@@ -134,14 +144,10 @@ describe("PDF viewer", () => {
           });
         },
         scale,
-        [originX, originY]
+        point
       );
 
       await awaitPromise(handlePromise);
-
-      await page.waitForFunction(
-        `document.elementFromPoint(${originX}, ${originY})?.textContent === "${text}"`
-      );
     }
 
     it("supports specifying a custom origin", async () => {
@@ -157,9 +163,26 @@ describe("PDF viewer", () => {
           const rect = await getSpanRectFromText(page, 2, text);
           const originX = rect.x + rect.width / 2;
           const originY = rect.y + rect.height / 2;
+          const origin = [originX, originY];
 
-          await waitForTextAfterZoom(page, originX, originY, 2, text);
-          await waitForTextAfterZoom(page, originX, originY, 0.8, text);
+          for (const scale of [2, 0.8]) {
+            await zoomAt(page, origin, scale);
+
+            const { x, y, width, height } = await getSpanRectFromText(
+              page,
+              2,
+              text
+            );
+            const context = `In ${browserName} after zooming by ${scale}`;
+            expect(originX).withContext(context).toBeGreaterThanOrEqual(x);
+            expect(originX)
+              .withContext(context)
+              .toBeLessThanOrEqual(x + width);
+            expect(originY).withContext(context).toBeGreaterThanOrEqual(y);
+            expect(originY)
+              .withContext(context)
+              .toBeLessThanOrEqual(y + height);
+          }
         })
       );
     });
@@ -512,6 +535,78 @@ describe("PDF viewer", () => {
               break;
             }
           }
+        })
+      );
+    });
+  });
+
+  describe("Canvas isn't cropped (bug 2094402)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      // At 60% zoom and DPR 1.5, the 489.6 x 633.6 viewport is rounded
+      // down to 488 x 632 CSS pixels.
+      pages = await loadAndWait(
+        "bug2094402.pdf",
+        ".textLayer .endOfContent",
+        "60",
+        {
+          earlySetup: () => {
+            Object.defineProperty(window, "devicePixelRatio", { value: 1.5 });
+          },
+        },
+        { capCanvasAreaFactor: -1 },
+        { width: 800, height: 1000 }
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must render the page edges when the page dimensions are rounded", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const wrapper = await page.$(".canvasWrapper");
+          const { data, width, height } = await decodePNG(
+            await wrapper.screenshot({ type: "png" })
+          );
+          const redAt = (x, y) => data[4 * (y * width + x)];
+
+          // The PDF has a black frame on a white background. Check each
+          // midpoint away from the corners, where two edges meet.
+          expect(redAt(Math.floor(width / 2), height - 1))
+            .withContext(`In ${browserName}, bottom edge`)
+            .toBeLessThan(0x40);
+          expect(redAt(width - 1, Math.floor(height / 2)))
+            .withContext(`In ${browserName}, right edge`)
+            .toBeLessThan(0x40);
+        })
+      );
+    });
+
+    it("must keep the canvas dimensions when a page is redrawn", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const getCanvasSize = () =>
+            page.$eval(".canvasWrapper canvas", ({ width, height }) => [
+              width,
+              height,
+            ]);
+          const size = await getCanvasSize();
+
+          // Simulate the page being evicted from the cache and redrawn.
+          const handle = await waitForPageRendered(page);
+          await page.evaluate(() => {
+            const { pdfViewer } = window.PDFViewerApplication;
+            pdfViewer.getPageView(0).reset();
+            pdfViewer.update();
+          });
+          await awaitPromise(handle);
+
+          expect(await getCanvasSize())
+            .withContext(`In ${browserName}`)
+            .toEqual(size);
         })
       );
     });
@@ -1900,6 +1995,47 @@ describe("PDF viewer", () => {
       );
     });
 
+    it("keeps the page under the pinch center far from the document start (bug 2100636)", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const pageNumber = "12";
+          await page.evaluate(n => {
+            window.PDFViewerApplication.pdfViewer.currentPageNumber = Number(n);
+          }, pageNumber);
+          const selector = `.page[data-page-number = "${pageNumber}"]`;
+          await page.waitForSelector(`${selector} .endOfContent`);
+
+          const { x, y, width, height } = await getRect(page, selector);
+          const centerX = x + width / 2;
+          const centerY = y + height / 2;
+          const getState = () =>
+            page.evaluate(
+              (cx, cy) => ({
+                scale: window.PDFViewerApplication.pdfViewer.currentScale,
+                pageNumber: document.elementFromPoint(cx, cy)?.closest(".page")
+                  ?.dataset.pageNumber,
+              }),
+              centerX,
+              centerY
+            );
+
+          let state = await getState();
+          expect(state.pageNumber).withContext(browserName).toBe(pageNumber);
+          for (const [startGap, endGap] of [
+            [25, 100],
+            [100, 25],
+          ]) {
+            await pinch(page, { centerX, centerY, startGap, endGap });
+            const previousScale = state.scale;
+            state = await getState();
+            const context = `In ${browserName}, ${startGap} -> ${endGap}`;
+            expect(state.scale).withContext(context).not.toBe(previousScale);
+            expect(state.pageNumber).withContext(context).toBe(pageNumber);
+          }
+        })
+      );
+    });
+
     it("keeps pinching when going from three fingers back to two", async () => {
       await Promise.all(
         pages.map(async ([browserName, page]) => {
@@ -2345,17 +2481,8 @@ describe("PDF viewer", () => {
     it("should restore all layer checkboxes to checked after unchecking them", async () => {
       await Promise.all(
         pages.map(async ([browserName, page]) => {
-          await showViewsManager(page);
-
-          await page.click("#viewsManagerSelectorButton");
-          await page.waitForSelector("#layersViewMenu", { visible: true });
-          await page.click("#layersViewMenu");
-          await page.waitForSelector("#layersView input[type='checkbox']");
-
           // Uncheck all checkboxes.
-          const checkboxes = await page.$$(
-            "#layersView input[type='checkbox']"
-          );
+          const checkboxes = await openLayersView(page);
           for (const checkbox of checkboxes) {
             await checkbox.click();
           }
@@ -2374,178 +2501,138 @@ describe("PDF viewer", () => {
   });
 
   describe("PDFPrintService", () => {
-    describe("blob URL revocation (issue #19988)", () => {
-      let pages;
+    let pages;
 
-      beforeEach(async () => {
-        pages = await loadAndWait(
-          "basicapi.pdf",
-          ".textLayer .endOfContent",
-          null,
-          {
-            earlySetup: () => {
-              // Track blob URLs created during the print phase (between
-              // beforeprint and afterprint).
-              let trackPrintURLs = false;
-              window._printBlobURLs = [];
+    function loadPrintTest(filename, selector, setup) {
+      return loadAndWait(filename, selector, null, {
+        prePageSetup: page => page.evaluateOnNewDocument(setup),
+        earlySetup: () => {
+          window.print = () => {
+            window._printResult = window._capturePrint();
+          };
+        },
+      });
+    }
 
-              const origCreate = URL.createObjectURL.bind(URL);
-              URL.createObjectURL = blob => {
-                const url = origCreate(blob);
-                if (trackPrintURLs) {
-                  window._printBlobURLs.push(url);
-                }
-                return url;
-              };
-
-              // beforeprint fires before renderPages(); start tracking here.
-              window.addEventListener("beforeprint", () => {
-                trackPrintURLs = true;
-              });
-
-              // window.print() is called by performPrint() after renderPages()
-              // completes and all images are loaded into #printContainer.
-              window.print = () => {
-                const isFirefox = navigator.userAgent.includes("Firefox");
-                if (isFirefox) {
-                  // Firefox re-fetches blob URLs when rendering the print
-                  // preview (especially when a service worker is registered).
-                  // Verify the URLs are still accessible at this point.
-                  window._printImagesAccessible = Promise.all(
-                    window._printBlobURLs.map(url =>
-                      fetch(url).then(
-                        () => true,
-                        () => false
-                      )
-                    )
-                  );
-                } else {
-                  // Chrome uses the cached decoded data already in the <img>
-                  // elements and does not re-fetch blob URLs for printing.
-                  // Just verify the images rendered correctly.
-                  const imgs = document.querySelectorAll("#printContainer img");
-                  window._printImagesAccessible = Promise.resolve(
-                    Array.from(
-                      imgs,
-                      img => img.complete && img.naturalWidth > 0
-                    )
-                  );
-                }
-              };
-            },
-            appSetup: app => {
-              app._testPrintResolver = Promise.withResolvers();
-            },
-            eventBusSetup: eventBus => {
-              eventBus.on(
-                "afterprint",
-                () => {
-                  // Wait for the checks initiated in window.print() before
-                  // resolving, so the test can assert on them.
-                  (window._printImagesAccessible ?? Promise.resolve([])).then(
-                    window.PDFViewerApplication._testPrintResolver.resolve
-                  );
-                },
-                { once: true }
-              );
-            },
-          }
+    async function printAndCapture(page) {
+      const result = await createPromise(page, resolve => {
+        window.addEventListener(
+          "afterprint",
+          () => resolve(window._printResult),
+          { once: true }
         );
       });
+      await waitAndClick(page, "#printButton");
+      return awaitPromise(result);
+    }
 
-      afterEach(async () => {
+    afterEach(async () => {
+      if (pages) {
         await closePages(pages);
-      });
-
-      it("must keep print image blob URLs accessible until destroy() is called", async () => {
-        await Promise.all(
-          pages.map(async ([browserName, page]) => {
-            await waitAndClick(page, "#printButton");
-
-            // Resolves with an array of booleans, one per print page image.
-            const accessible = await awaitPromise(
-              await page.evaluateHandle(() => [
-                window.PDFViewerApplication._testPrintResolver.promise,
-              ])
-            );
-
-            expect(accessible.length)
-              .withContext(`In ${browserName}: print pages were rendered`)
-              .toBeGreaterThan(0);
-            expect(accessible.every(v => v))
-              .withContext(
-                `In ${browserName}: all print images accessible at print time`
-              )
-              .toBeTrue();
-          })
-        );
-      });
+        pages = null;
+      }
     });
 
-    describe("@page size stylesheet under CSP", () => {
-      let pages;
+    it("prints user-selected layer visibility and retains untouched print defaults (bug 2099520)", async () => {
+      pages = await loadPrintTest("bug2099520.pdf", ".page canvas", () => {
+        window._capturePrint = () => {
+          const layerCount = 4;
+          const image = document.querySelector("#printContainer img");
+          const ctx = new OffscreenCanvas(layerCount, 1).getContext("2d");
+          // Sample the centers of the four layer rectangles.
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(image, 0, 0, layerCount, 1);
+          const { data } = ctx.getImageData(0, 0, layerCount, 1);
+          return Array.from(data).filter((_, index) => index % 4 === 0);
+        };
+      });
 
-      beforeEach(async () => {
-        pages = await loadAndWait(
-          "basicapi.pdf",
-          ".textLayer .endOfContent",
-          null,
-          {
-            earlySetup: () => {
-              // Capture state during window.print(): destroy() removes the
-              // @page stylesheet from adoptedStyleSheets right afterwards.
-              window._pageRuleApplied = null;
-              window.print = () => {
-                window._pageRuleApplied = document.adoptedStyleSheets.some(
-                  s =>
-                    s.cssRules.length > 0 &&
-                    [...s.cssRules].some(r => r.cssText.includes("@page"))
-                );
-              };
-            },
-            appSetup: app => {
-              app._testPrintResolver = Promise.withResolvers();
-            },
-            eventBusSetup: eventBus => {
-              eventBus.on(
-                "afterprint",
-                () => {
-                  window.PDFViewerApplication._testPrintResolver.resolve();
-                },
-                { once: true }
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const [shown, hidden] = await openLayersView(page);
+          await shown.click();
+          await hidden.click();
+
+          // Hidden layers leave the paper white.
+          expect(await printAndCapture(page))
+            .withContext(`In ${browserName}`)
+            .toEqual([255, 0, 255, 0]);
+        })
+      );
+    });
+
+    it("keeps print image blob URLs accessible until destroy() is called (issue #19988)", async () => {
+      pages = await loadPrintTest(
+        "basicapi.pdf",
+        ".textLayer .endOfContent",
+        () => {
+          // Track blob URLs created after print rendering starts.
+          let trackPrintURLs = false;
+          const printURLs = [];
+          const createObjectURL = URL.createObjectURL.bind(URL);
+          URL.createObjectURL = blob => {
+            const url = createObjectURL(blob);
+            if (trackPrintURLs) {
+              printURLs.push(url);
+            }
+            return url;
+          };
+          window.addEventListener("beforeprint", () => {
+            trackPrintURLs = true;
+          });
+
+          window._capturePrint = () => {
+            if (navigator.userAgent.includes("Firefox")) {
+              // Firefox re-fetches blob URLs when rendering the preview.
+              return Promise.allSettled(printURLs.map(url => fetch(url))).then(
+                results => results.map(({ status }) => status === "fulfilled")
               );
-            },
-          }
-        );
-      });
-
-      afterEach(async () => {
-        await closePages(pages);
-      });
-
-      // The @page rule is injected via a constructable stylesheet, which is
-      // exempt from CSP, so the strict policy in web/viewer.html applies it.
-      it("must apply the injected @page rule (no CSP block)", async () => {
-        await Promise.all(
-          pages.map(async ([browserName, page]) => {
-            await waitAndClick(page, "#printButton");
-            await awaitPromise(
-              await page.evaluateHandle(() => [
-                window.PDFViewerApplication._testPrintResolver.promise,
-              ])
+            }
+            // Chrome uses the images that were already decoded.
+            return Array.from(
+              document.querySelectorAll("#printContainer img"),
+              img => img.complete && img.naturalWidth > 0
             );
+          };
+        }
+      );
 
-            const hasPageRule = await page.evaluate(
-              () => window._pageRuleApplied
-            );
-            expect(hasPageRule)
-              .withContext(
-                `In ${browserName}: injected @page stylesheet was parsed`
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const accessible = await printAndCapture(page);
+          expect(accessible.length)
+            .withContext(`In ${browserName}: print pages were rendered`)
+            .toBeGreaterThan(0);
+          expect(accessible.every(Boolean))
+            .withContext(`In ${browserName}: print images were accessible`)
+            .toBeTrue();
+        })
+      );
+    });
+
+    // A constructable stylesheet lets the viewer apply the print page size
+    // under viewer.html's Content Security Policy.
+    it("applies the print @page rule under CSP", async () => {
+      pages = await loadPrintTest(
+        "basicapi.pdf",
+        ".textLayer .endOfContent",
+        () => {
+          window._capturePrint = () =>
+            document.adoptedStyleSheets.some(sheet =>
+              Array.from(sheet.cssRules).some(rule =>
+                rule.cssText.includes("@page")
               )
-              .toBeTrue();
-          })
-        );
-      });
+            );
+        }
+      );
+
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          expect(await printAndCapture(page))
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+        })
+      );
     });
   });
 

@@ -47,7 +47,6 @@ import {
   LoopbackPort,
   StatTimer,
 } from "./api_utils.js";
-import { initGPU, isGPUReady } from "./webgpu.js";
 import { isDataScheme, isValidFetchUrl } from "./dom_utils.js";
 import { MessageHandler, wrapReason } from "../shared/message_handler.js";
 import {
@@ -67,6 +66,7 @@ import { MathClamp } from "../shared/math_clamp.js";
 import { Metadata } from "./metadata.js";
 import { ObjectHandler } from "./object_handler.js";
 import { OptionalContentConfig } from "./optional_content_config.js";
+import { OutputScale } from "./output_scale.js";
 import { PagesMapper } from "./pages_mapper.js";
 import { PageViewport } from "./page_viewport.js";
 import { PDFDataTransportStream } from "./transport_stream.js";
@@ -143,16 +143,15 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  * @property {string} [wasmUrl] - The URL where the wasm files are located.
  *   Include the trailing slash.
  * @property {boolean} [useWorkerFetch] - Enable using the Fetch API in the
- *   worker-thread when reading built-in CMap files, standard font files,
- *   and wasm files. If `true`, the `BinaryDataFactory` option is ignored.
- *   The default value is `true` in web environments and `false` in Node.js.
+ *   worker-thread when reading built-in CMap files, ICC profiles, standard
+ *   font files, and wasm files. If `true`, the `BinaryDataFactory` option is
+ *   ignored.
+ *   In web environments, this defaults to `true` when using the default
+ *   `BinaryDataFactory`, packed CMaps, and valid fetch URLs for all four
+ *   resources. It defaults to `false` in Node.js.
  * @property {boolean} [useWasm] - Attempt to use WebAssembly in order to
  *    improve e.g. image decoding performance.
  *    The default value is `true`.
- * @property {boolean} [stopAtErrors] - Reject certain promises, e.g.
- *   `getOperatorList`, `getTextContent`, and `RenderTask`, when the associated
- *   PDF data cannot be successfully parsed, instead of attempting to recover
- *   whatever possible of the data. The default value is `false`.
  * @property {boolean} [isOffscreenCanvasSupported] - Determines if we can use
  *   `OffscreenCanvas` in the worker. Primarily used to improve performance of
  *   image conversion/rendering.
@@ -174,6 +173,9 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *   parsed font data from the worker-thread. This may be useful for debugging
  *   purposes (and backwards compatibility), but note that it will lead to
  *   increased memory usage. The default value is `false`.
+ * @property {boolean} [debugTextLayerFonts] - When true, the glyphs of the
+ *   text layer fonts are the outlines of their boxes. This may be useful for
+ *   debugging purposes. The default value is `false`.
  * @property {boolean} [enableXfa] - Render Xfa forms if any.
  *   The default value is `false`.
  * @property {HTMLDocument} [ownerDocument] - Specify an explicit document
@@ -201,8 +203,8 @@ const RENDERING_CANCELLED_TIMEOUT = 100; // ms
  *    create SVG filters when rendering some images on the main canvas.
  *    The default value is {DOMFilterFactory}.
  * @property {object} [BinaryDataFactory] - The factory that will be used when
- *   falling back to reading built-in CMap files, standard font files,
- *   and wasm files in the main-thread.
+ *   falling back to reading built-in CMap files, ICC profiles, standard font
+ *   files, and wasm files in the main-thread.
  *   The default value is {DOMBinaryDataFactory}.
  * @property {boolean} [enableHWA] - Enables hardware acceleration for
  *   rendering. The default value is `true`.
@@ -257,7 +259,6 @@ function getDocument(src = {}) {
   const iccUrl = getFactoryUrlProp(src.iccUrl);
   const standardFontDataUrl = getFactoryUrlProp(src.standardFontDataUrl);
   const wasmUrl = getFactoryUrlProp(src.wasmUrl);
-  const ignoreErrors = src.stopAtErrors !== true;
   const isOffscreenCanvasSupported =
     typeof src.isOffscreenCanvasSupported === "boolean"
       ? src.isOffscreenCanvasSupported
@@ -272,6 +273,7 @@ function getDocument(src = {}) {
   const disableFontFace =
     typeof src.disableFontFace === "boolean" ? src.disableFontFace : isNodeJS;
   const fontExtraProperties = src.fontExtraProperties === true;
+  const debugTextLayerFonts = src.debugTextLayerFonts === true;
   const enableXfa = src.enableXfa === true;
   const ownerDocument = src.ownerDocument || globalThis.document;
   const disableRange = src.disableRange === true;
@@ -295,9 +297,6 @@ function getDocument(src = {}) {
       : DOMBinaryDataFactory);
   const enableHWA = src.enableHWA !== false;
   const enableWebGPU = src.enableWebGPU !== false;
-  if (enableWebGPU) {
-    initGPU(); // Initialize without delaying document loading.
-  }
   const useWasm = src.useWasm !== false;
   const pagesMapper = src.pagesMapper || new PagesMapper();
 
@@ -320,9 +319,11 @@ function getDocument(src = {}) {
           BinaryDataFactory === DOMBinaryDataFactory &&
           cMapUrl &&
           cMapPacked &&
+          iccUrl &&
           standardFontDataUrl &&
           wasmUrl &&
           isValidFetchUrl(cMapUrl, document.baseURI) &&
+          isValidFetchUrl(iccUrl, document.baseURI) &&
           isValidFetchUrl(standardFontDataUrl, document.baseURI) &&
           isValidFetchUrl(wasmUrl, document.baseURI)
         ));
@@ -345,7 +346,12 @@ function getDocument(src = {}) {
       (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) ||
       useWorkerFetch
         ? null
-        : new BinaryDataFactory({ cMapUrl, standardFontDataUrl, wasmUrl }),
+        : new BinaryDataFactory({
+            cMapUrl,
+            iccUrl,
+            standardFontDataUrl,
+            wasmUrl,
+          }),
   };
 
   if (!worker) {
@@ -388,11 +394,12 @@ function getDocument(src = {}) {
     enableXfa,
     evaluatorOptions: {
       disableFontFace,
-      ignoreErrors,
+      ignoreErrors: true,
       isOffscreenCanvasSupported,
       isImageDecoderSupported,
       canvasMaxAreaInBytes,
       fontExtraProperties,
+      debugTextLayerFonts,
       useSystemFonts,
       useWasm,
       useWorkerFetch,
@@ -410,6 +417,7 @@ function getDocument(src = {}) {
     rendererWorker: task._rendererWorker,
     enableWebGPU,
     loadingParams: {
+      debugTextLayerFonts,
       disableAutoFetch,
       enableXfa,
     },
@@ -1056,11 +1064,21 @@ class PDFDocumentProxy {
    *  extracted pages sharing the same source page, or -1 if it isn't extracted.
    *  This routes editor annotations when the viewer contains multiple copies
    *  of a source page.
-   * @returns {Promise<Uint8Array>} A promise that is resolved with a
-   *   {Uint8Array} containing the full data of the saved document.
+   * @param {object} [options]
+   * @param {function(Array<object>): Promise<Uint8Array | null>}
+   *   [options.printToPDF] - Generates appearances for edited annotations in
+   *   the extracted pages.
+   * @param {boolean | "non-forms"} [options.flatten] - Flatten extracted
+   *   annotations; see {@link SaveDocumentParameters}. The default value is
+   *   `false`.
+   * @param {"display" | "print"} [options.intent] - Visibility to use when
+   *   flattening; see {@link SaveDocumentParameters}. The default value is
+   *   `"print"`.
+   * @returns {Promise<Uint8Array|null>} The extracted PDF bytes, or `null`
+   *   if extraction fails.
    */
-  extractPages(pageInfos, copyLevels = null) {
-    return this._transport.extractPages(pageInfos, copyLevels);
+  extractPages(pageInfos, copyLevels = null, options = {}) {
+    return this._transport.extractPages(pageInfos, copyLevels, options);
   }
 
   /**
@@ -1177,10 +1195,13 @@ class PDFDocumentProxy {
 /**
  * Page getTextContent parameters.
  * @typedef {object} getTextContentParameters
- * @property {boolean} [includeMarkedContent] - When true include marked
- *   content items in the items array of TextContent. The default is `false`.
- * @property {boolean} [disableNormalization] - When true the text is *not*
- *   normalized in the worker-thread. The default is `false`.
+ * @property {boolean} [enableMarkedContent] - When true include marked
+ *   content items in the items array of TextContent. The default is `true`.
+ * @property {boolean} [enableNormalization] - When true the text is
+ *   normalized in the worker-thread. The default is `true`.
+ * @property {boolean} [includeTextLayerFonts] - When true generate the fonts
+ *   used by {@link TextLayer}, and fit the text items to them. Only needed
+ *   for rendering a text layer. The default is `false`.
  */
 
 /**
@@ -1188,7 +1209,7 @@ class PDFDocumentProxy {
  * @typedef {object} TextContent
  * @property {Array<TextItem | TextMarkedContent>} items - Array of
  *   {@link TextItem} and {@link TextMarkedContent} objects. TextMarkedContent
- *   items are included when includeMarkedContent is true.
+ *   items are included when enableMarkedContent is true.
  * @property {Record<string, TextStyle>} styles - {@link TextStyle} objects,
  *   indexed by font name.
  * @property {string | null} lang - The document /Lang attribute.
@@ -1199,12 +1220,20 @@ class PDFDocumentProxy {
  * @typedef {object} TextItem
  * @property {string} str - Text content.
  * @property {string} dir - Text direction: 'ttb', 'ltr' or 'rtl'.
- * @property {Array<any>} transform - Transformation matrix.
+ * @property {Float32Array} transform - Six-element transformation matrix.
  * @property {number} width - Width in device space.
  * @property {number} height - Height in device space.
  * @property {string} fontName - Font name used by PDF.js for converted font.
  * @property {boolean} hasEOL - Indicating if the text content is followed by a
  *   line-break.
+ * @property {number} [letterSpacing] - Additional letter spacing, in em.
+ * @property {number} [wordSpacing] - Additional word spacing, in em.
+ * @property {number} [textLayerAdvance] - Advance of the text in the generated
+ *   font, without the letter and word spacing, in em.
+ * @property {string} [textLayerLigature] - OpenType feature that selects the
+ *   glyph for this span in the generated font.
+ * @property {string} [textLayerStr] - Text with fixed-width spaces for
+ *   rendering with the generated font. It has the same length as `str`.
  */
 
 /**
@@ -1223,6 +1252,18 @@ class PDFDocumentProxy {
  * @property {number} descent - Font descent.
  * @property {boolean} vertical - Whether or not the text is in vertical mode.
  * @property {string} fontFamily - The possible font family.
+ * @property {TextLayerFont} [textLayerFont] - The generated font for the text
+ *   layer, when available.
+ */
+
+/**
+ * A font with empty glyphs, having the advances of the PDF font, and a line
+ * height of one em. For a vertical font, they're the vertical advances.
+ * @typedef {object} TextLayerFont
+ * @property {string} name - Font family name.
+ * @property {Uint8Array} data - TrueType font.
+ * @property {number} ascent - Fraction of the em above the baseline.
+ * @property {number} advanceScale - Multiplier from encoded to PDF advances.
  */
 
 /**
@@ -1494,6 +1535,14 @@ class PDFPageProxy {
   }
 
   /**
+   * @type {DocumentInitParameters} A subset of the current
+   *   {DocumentInitParameters}, which are needed in the viewer.
+   */
+  get loadingParams() {
+    return this._transport.loadingParams;
+  }
+
+  /**
    * @type {boolean} True if only XFA form.
    */
   get isPureXfa() {
@@ -1663,7 +1712,7 @@ class PDFPageProxy {
       pageColors,
       operationsFilter,
       rendererWorker: this._transport.rendererWorker,
-      waitForGPU: () => this._transport.waitForGPU(),
+      enableWebGPU: this._transport.enableWebGPU,
     });
 
     (intentState.renderTasks ||= new Set()).add(internalRenderTask);
@@ -1758,24 +1807,17 @@ class PDFPageProxy {
    * @returns {ReadableStream} Stream for reading text content chunks.
    */
   streamTextContent({
-    includeMarkedContent = false,
-    disableNormalization = false,
+    enableMarkedContent,
+    enableNormalization,
+    includeTextLayerFonts,
   } = {}) {
-    const TEXT_CONTENT_CHUNK_SIZE = 100;
-
-    return this._transport.messageHandler.sendWithStream(
-      "GetTextContent",
-      {
-        pageId: this.#pagesMapper.getPageId(this._pageIndex + 1) - 1,
-        pageIndex: this._pageIndex,
-        includeMarkedContent: includeMarkedContent === true,
-        disableNormalization: disableNormalization === true,
-      },
-      {
-        highWaterMark: TEXT_CONTENT_CHUNK_SIZE,
-        size: textContent => textContent.items.length,
-      }
-    );
+    return this._transport.messageHandler.sendWithStream("GetTextContent", {
+      pageId: this.#pagesMapper.getPageId(this._pageIndex + 1) - 1,
+      pageIndex: this._pageIndex,
+      enableMarkedContent: enableMarkedContent !== false,
+      enableNormalization: enableNormalization !== false,
+      includeTextLayerFonts: includeTextLayerFonts === true,
+    });
   }
 
   /**
@@ -1808,7 +1850,9 @@ class PDFPageProxy {
       }
       textContent.lang ??= value.lang;
       Object.assign(textContent.styles, value.styles);
-      textContent.items.push(...value.items);
+      for (const item of value.items) {
+        textContent.items.push(item);
+      }
     }
     return textContent;
   }
@@ -2372,8 +2416,6 @@ class WorkerTransport {
 
   #fullReader = null;
 
-  #hasMeshPattern = false;
-
   #methodPromises = new Map();
 
   #networkStream = null;
@@ -2388,7 +2430,9 @@ class WorkerTransport {
 
   #passwordCapability = null;
 
-  #printToPDF = null;
+  #printToPDFCallbacks = new Map();
+
+  #printToPDFId = 0;
 
   constructor(
     messageHandler,
@@ -2408,6 +2452,7 @@ class WorkerTransport {
       styleElement: params.styleElement,
     });
     this.rendererWorker = params.rendererWorker;
+    this.enableWebGPU = params.enableWebGPU;
     this.loadingParams = params.loadingParams;
     this._params = params;
 
@@ -2775,6 +2820,11 @@ class WorkerTransport {
       page._startRenderPage(data.transparency, data.cacheKey);
     });
 
+    messageHandler.on(
+      "LoadSystemFont",
+      data => !this.destroyed && this.fontLoader.hasSystemFontGlyphs(data)
+    );
+
     const objectHandler = new ObjectHandler({
       messageHandler,
       commonObjs: this.commonObjs,
@@ -2819,10 +2869,6 @@ class WorkerTransport {
 
       if (!this.commonObjs.has(id)) {
         objectHandler.resolveCommonObject(id, type, exportedData);
-        // Patterns in Type 3 fonts use common objects.
-        if (type === "Pattern" && this.commonObjs.get(id)[0] === "Mesh") {
-          this.#hasMeshPattern = true;
-        }
       }
       return null;
     });
@@ -2832,10 +2878,6 @@ class WorkerTransport {
         // Ignore any pending requests if the worker was terminated.
         return;
       }
-      if (type === "Pattern" && imageData[0] === "Mesh") {
-        this.#hasMeshPattern = true;
-      }
-
       if (objectHandler.resolveObject(id, pageProxyId, type, imageData)) {
         this.rendererWorker?.sendObj(id, pageProxyId, type, imageData);
       }
@@ -2866,12 +2908,34 @@ class WorkerTransport {
       typeof PDFJSDev === "undefined" ||
       PDFJSDev.test("TESTING || MOZCENTRAL")
     ) {
-      messageHandler.on("PrintToPDF", data => this.#printToPDF?.(data) ?? null);
+      messageHandler.on(
+        "PrintToPDF",
+        ({ id, entries }) =>
+          this.#printToPDFCallbacks.get(id)?.(entries) ?? null
+      );
     }
   }
 
   getData() {
     return this.messageHandler.sendWithPromise("GetData", null);
+  }
+
+  #sendSaveRequest(action, data, transfer, printToPDF) {
+    if (
+      (typeof PDFJSDev === "undefined" ||
+        PDFJSDev.test("TESTING || MOZCENTRAL")) &&
+      printToPDF &&
+      data.annotationStorage
+    ) {
+      data.printToPDFId = ++this.#printToPDFId;
+      this.#printToPDFCallbacks.set(data.printToPDFId, printToPDF);
+    }
+    return this.messageHandler
+      .sendWithPromise(action, data, transfer)
+      .finally(() => {
+        this.#printToPDFCallbacks.delete(data.printToPDFId);
+        this.annotationStorage.resetModified();
+      });
   }
 
   saveDocument({ printToPDF = null, flatten = false, intent = "print" } = {}) {
@@ -2882,36 +2946,30 @@ class WorkerTransport {
       );
     }
     const { map, transfer } = this.annotationStorage.serializable;
-    if (
-      typeof PDFJSDev === "undefined" ||
-      PDFJSDev.test("TESTING || MOZCENTRAL")
-    ) {
-      this.#printToPDF = printToPDF;
-    }
-
-    return this.messageHandler
-      .sendWithPromise(
-        "SaveDocument",
-        {
-          isPureXfa: !!this._htmlForXfa,
-          numPages: this._numPages,
-          annotationStorage: map,
-          supportsPrintToPDF: this.#printToPDF !== null,
-          filename: this.#fullReader?.filename ?? null,
-          flatten,
-          intent: this.#getFlattenIntent(intent),
-        },
-        transfer
-      )
-      .finally(() => {
-        this.#printToPDF = null;
-        this.annotationStorage.resetModified();
-      });
+    return this.#sendSaveRequest(
+      "SaveDocument",
+      {
+        isPureXfa: !!this._htmlForXfa,
+        numPages: this._numPages,
+        annotationStorage: map,
+        filename: this.#fullReader?.filename ?? null,
+        flatten,
+        intent: this.#getFlattenIntent(intent),
+      },
+      transfer,
+      printToPDF
+    );
   }
 
-  extractPages(pageInfos, copyLevels = null) {
+  extractPages(
+    pageInfos,
+    copyLevels = null,
+    { printToPDF = null, flatten = false, intent = "print" } = {}
+  ) {
     const params = {
       pageInfos,
+      flatten,
+      intent: this.#getFlattenIntent(intent),
     };
     let transfer;
     const ImageBitmapCtor = globalThis.ImageBitmap;
@@ -2963,21 +3021,7 @@ class WorkerTransport {
       }
       params.annotationStorage = map;
     }
-    return this.messageHandler
-      .sendWithPromise("ExtractPages", params, transfer)
-      .finally(() => {
-        this.annotationStorage.resetModified();
-      });
-  }
-
-  /**
-   * @returns {Promise<boolean> | null} GPU initialization result, or null if
-   *   no wait is needed.
-   */
-  waitForGPU() {
-    return this._params.enableWebGPU && this.#hasMeshPattern && !isGPUReady()
-      ? initGPU()
-      : null;
+    return this.#sendSaveRequest("ExtractPages", params, transfer, printToPDF);
   }
 
   getPage(pageNumber) {
@@ -3330,8 +3374,6 @@ class InternalRenderTask {
 
   #rendererTask = null;
 
-  #waitForGPU = null;
-
   capability = createPromiseCapability();
 
   static #canvasInUse = new WeakSet();
@@ -3352,7 +3394,7 @@ class InternalRenderTask {
     pageColors = null,
     operationsFilter = null,
     rendererWorker = null,
-    waitForGPU = null,
+    enableWebGPU = false,
   }) {
     this.callback = callback;
     this.params = params;
@@ -3382,7 +3424,7 @@ class InternalRenderTask {
     this._canvas = params.canvas;
     this._canvasContext = params.canvas ? null : params.canvasContext;
     this._operationsFilter = operationsFilter;
-    this.#waitForGPU = waitForGPU;
+    this.enableWebGPU = enableWebGPU;
 
     this.#rendererTask =
       rendererWorker?.createRenderTask({
@@ -3491,7 +3533,11 @@ class InternalRenderTask {
         this.objs,
         this.canvasFactory,
         this.filterFactory,
-        { optionalContentConfig },
+        {
+          optionalContentConfig,
+          pixelRatio: OutputScale.pixelRatio,
+          enableWebGPU: this.enableWebGPU,
+        },
         this.annotationCanvasMap,
         this.pageColors,
         dependencyTracker,
@@ -3571,16 +3617,6 @@ class InternalRenderTask {
   async _next() {
     if (this.cancelled) {
       return;
-    }
-    if (!this.#rendererTask) {
-      // Pattern messages precede their operators.
-      const gpuPromise = this.#waitForGPU?.();
-      if (gpuPromise) {
-        await gpuPromise;
-        if (this.cancelled) {
-          return;
-        }
-      }
     }
     const { operatorList } = this;
     const { lastChunk } = operatorList;
