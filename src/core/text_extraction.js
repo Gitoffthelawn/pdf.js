@@ -35,6 +35,7 @@ const SIMPLE_TEXT =
   /^[[ \p{scx=Latin}\p{scx=Greek}\p{scx=Cyrillic}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}[\p{scx=Common}&&[\p{L}\p{N}]]\p{Mn}\p{P}\p{S}]--[\p{Emoji_Presentation}\p{Variation_Selector}]]+$/v;
 const SIMPLE_RTL_TEXT =
   /^[ \ufb50-\ufdff\ufe70-\ufefc\p{sc=Hebr}\p{Mn}\p{P}]+$/u;
+const ARABIC_REGEXP = /\p{sc=Arabic}/u;
 const MIN_SPACE_GAP = 30;
 // Firefox rounds spacing below this size to zero at 100% zoom.
 const MIN_CSS_SPACING = 1 / 160;
@@ -149,6 +150,8 @@ function createActualTextState() {
 class ActualText {
   #first = null;
 
+  #firstIsWhitespace = false;
+
   #positions;
 
   #start = 0;
@@ -171,7 +174,8 @@ class ActualText {
     advance,
     charSpacing,
     spaceWidth,
-    vertical
+    vertical,
+    isWhitespace
   ) {
     const axis = vertical ? 2 : 0;
     const sign = vertical ? -1 : 1;
@@ -197,7 +201,8 @@ class ActualText {
     }
 
     const first = this.#first;
-    if (!first) {
+    // Whitespace supplies a baseline until the first non-whitespace glyph.
+    if (!first || (this.#firstIsWhitespace && !isWhitespace)) {
       this.#first = {
         fontName,
         transform: transform.slice(),
@@ -212,11 +217,13 @@ class ActualText {
         vertical,
         charSpacing,
       };
+      this.#firstIsWhitespace = isWhitespace;
+      this.#start = 0;
       this.#end = Math.max(0, advance);
       return;
     }
-    // A span has one baseline: only the glyphs on the first line give the
-    // extent of the replacement.
+    // A span has one baseline: only the glyphs on the line of the first one
+    // give the extent of the replacement.
     const projection = a * first.a + b * first.b;
     if (
       first.vertical !== vertical ||
@@ -745,8 +752,20 @@ function getSpanText(glyphs, first, last, rtl, fixedSpaces) {
 // Contextual shaping and mixed bidi need browser measurement.
 function hasSimpleGlyphOrder({ str, dir }, parts, visualText) {
   return dir === "rtl"
-    ? SIMPLE_RTL_TEXT.test(str) && str === parts.toReversed().join("")
+    ? SIMPLE_RTL_TEXT.test(str) && isReversedText(str, parts)
     : (SIMPLE_ASCII.test(str) || SIMPLE_TEXT.test(str)) && str === visualText;
+}
+
+function isReversedText(str, parts) {
+  let offset = 0;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (!str.startsWith(part, offset)) {
+      return false;
+    }
+    offset += part.length;
+  }
+  return offset === str.length;
 }
 
 function widthFittedItem(item, metrics, visualText) {
@@ -925,7 +944,7 @@ function measureGlyphGaps(glyphs, first, last, font, tolerance) {
   return true;
 }
 
-function getBidiRun(run, unmirrored, onMirror) {
+function getBidiRun(run, unmirrored, fonts, font) {
   const { glyphs, vertical } = run;
   const fullItem = makeTextItem(run, 0, glyphs.length - 1, "");
   if (unmirrored) {
@@ -948,13 +967,20 @@ function getBidiRun(run, unmirrored, onMirror) {
   if (unmirrored) {
     parts.reverse();
   }
+  // The text has the logical characters of the mirrored glyphs.
+  const onMirror =
+    fonts && ((glyph, unicode) => fonts.addGlyph(font, unicode, glyph.advance));
   Object.assign(fullItem, bidi(parts, -1, vertical, onMirror));
-  return {
-    run,
-    item: fullItem,
-    text: parts.map(part => part.unicode ?? part),
-    unmirrored,
-  };
+  const text = parts.map(part => part.unicode ?? part);
+  if (
+    fonts &&
+    fullItem.dir === "rtl" &&
+    ARABIC_REGEXP.test(fullItem.str) &&
+    isReversedText(fullItem.str, text)
+  ) {
+    fonts.addJoiningForms(font, parts.reverse());
+  }
+  return { run, item: fullItem, text, unmirrored };
 }
 
 function appendTextItem(run, first, item, items) {
@@ -1430,14 +1456,7 @@ class TextExtraction {
         intersectRun(intersector, run);
         continue;
       }
-      // The text has the logical characters of the mirrored glyphs, hence the
-      // generated font needs them too.
-      items[i] = getBidiRun(
-        run,
-        unmirrored,
-        fonts &&
-          ((glyph, unicode) => fonts.addGlyph(font, unicode, glyph.advance))
-      );
+      items[i] = getBidiRun(run, unmirrored, fonts, font);
     }
     if (intersector) {
       return;

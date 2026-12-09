@@ -10301,6 +10301,13 @@
     "isOffscreenCanvasSupported": false
   },
   {
+    "id": "issue22708",
+    "file": "pdfs/issue22708.pdf",
+    "md5": "d44a5098807fb7094ff18e12b0405c1a",
+    "rounds": 1,
+    "type": "eq"
+  },
+  {
     "id": "bug1820909",
     "file": "pdfs/bug1820909.pdf",
     "md5": "d95a83a868671a03cbf322f16b2e2b9d",
@@ -15551,5 +15558,13 @@
     "rounds": 1,
     "type": "text",
     "about": "ActualText of structure elements replacing the drawn glyphs, e.g. the LaTeX logo."
+  },
+  {
+    "id": "text_layer_arabic_forms",
+    "file": "pdfs/text_layer_arabic_forms.pdf",
+    "md5": "e3be664c8544dd04a2fc2510c5a8227d",
+    "rounds": 1,
+    "type": "text",
+    "about": "Text-layer advances for Arabic contextual forms and isolated and joined lam-alef ligatures."
   }
 ]

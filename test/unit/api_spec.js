@@ -5634,6 +5634,24 @@ page 1 / 3`);
         ).toBeCloseTo(replacement.width, 2);
       });
 
+      it("places ActualText on the first non-whitespace glyph when available", async function () {
+        const pdfPage = await loadTextPage(
+          "BT /F1 20 Tf 10 150 Td " +
+            `${showActualText("Visible", "( ) Tj 0 -30 Td ( A) Tj")} 0 -30 Td ` +
+            `${showActualText("Blank", "(  ) Tj")} ET`
+        );
+
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+        const [visible, blank] = items.filter(({ str }) => str);
+        expect(visible.str).toBe("Visible");
+        expect(visible.transform[4]).toBeCloseTo(15.56, 2);
+        expect(visible.transform[5]).toBe(120);
+        expect(visible.width).toBeCloseTo(13.34, 2);
+        expect(blank.str).toBe("Blank");
+        expect(blank.transform[5]).toBe(90);
+        expect(blank.width).toBeCloseTo(11.12, 2);
+      });
+
       it("keeps the spaces out of a one-character ActualText", async function () {
         // X draws " ." like a leader dot, which gives a " ." kerning pair.
         const pdfPage = await loadPage({
@@ -5857,6 +5875,73 @@ page 1 / 3`);
         expect(item.letterSpacing).toBe(0);
         const font = new FontTestData(styles[item.fontName].textLayerFont.data);
         font.expectKerningPairs([["A", "V", -100]]);
+      });
+
+      async function expectArabicAdvances(data, expected) {
+        if (isNodeJS) {
+          pending("Requires browser font shaping.");
+        }
+        const pdfPage = await loadPage({ data });
+        const { items, styles } =
+          await pdfPage.getTextContent(textLayerOptions);
+        const textItems = items.filter(({ str }) => str);
+        const textLayerFont = styles[textItems[0].fontName].textLayerFont;
+        const font = await new FontFace(
+          "ArabicTextLayerTest",
+          textLayerFont.data
+        ).load();
+        document.fonts.add(font);
+        try {
+          const ctx = document.createElement("canvas").getContext("2d");
+          ctx.font = `100px ${font.family}`;
+          ctx.direction = "rtl";
+          for (const [i, [str, advance]] of expected.entries()) {
+            expect(textItems[i].str).toBe(str);
+            expect(ctx.measureText(str).width)
+              .withContext(str)
+              .toBeCloseTo(advance / 10, 1);
+          }
+        } finally {
+          document.fonts.delete(font);
+        }
+      }
+
+      it("shapes Arabic letters with their contextual PDF advances", async function () {
+        // "بيت" drawn from left to right, then its letters drawn isolated.
+        const isolated =
+          "(\\203) Tj 25 0 Td (\\204) Tj 25 0 Td (\\205) Tj 25 0 Td ";
+        await expectArabicAdvances(
+          buildTextPdf(
+            "BT /F1 20 Tf 100 150 Td (\\200\\201\\202) Tj ET " +
+              `BT /F1 20 Tf 10 120 Td ${isolated.repeat(2)}ET`,
+            fontOptions([
+              ["uni062A", 550],
+              ["uni064A", 200],
+              ["uni0628", 300],
+              ["afii57418", 600],
+              ["afii57450", 500],
+              ["afii57416", 600],
+            ])
+          ),
+          [["بيت", 1050]]
+        );
+      });
+
+      it("shapes isolated and joined lam-alef ligatures with distinct PDF advances", async function () {
+        await expectArabicAdvances(
+          buildToUnicodeTextPdf(
+            "BT /F1 20 Tf 10 150 Td (W) Tj 0 -30 Td (iA) Tj ET",
+            [
+              ["W", "لا"],
+              ["i", "لا"],
+              ["A", "س"],
+            ]
+          ),
+          [
+            ["لا", 944],
+            ["سلا", 889],
+          ]
+        );
       });
 
       it("kerns RTL glyphs in visual order and exposes text in logical order", async function () {
