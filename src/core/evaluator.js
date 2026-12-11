@@ -2411,7 +2411,8 @@ class PartialEvaluator {
     resources ||= Dict.empty;
     stateManager ||= new StateManager(new TextState());
 
-    let markedContentLevel = 0;
+    // Track whether each open sequence emitted a begin marker.
+    const markedContentStack = [];
     let textMarkedContentLevel = null;
     // Forms inside an ActualText sequence keep their own text, unless the form
     // itself is a structure content item.
@@ -2662,14 +2663,13 @@ class PartialEvaluator {
     }
 
     function closeMarkedContent(level = 0) {
-      textRuns.flush();
-
-      for (; markedContentLevel > level; markedContentLevel--) {
-        if (actualText?.level === markedContentLevel) {
+      while (markedContentStack.length > level) {
+        if (actualText?.level === markedContentStack.length) {
           actualText.emit(textRuns);
           actualText = null;
         }
-        if (enableMarkedContent) {
+        if (markedContentStack.pop()) {
+          textRuns.flush();
           textContent.items.push({ type: "endMarkedContent" });
         }
       }
@@ -2677,11 +2677,9 @@ class PartialEvaluator {
 
     function closeContent() {
       closeMarkedContent();
-      // The replacement of a form XObject being a structure content item.
-      if (actualText) {
-        actualText.emit(textRuns);
-        textRuns.flush();
-      }
+      // A form XObject can have a replacement for the entire stream.
+      actualText?.emit(textRuns);
+      textRuns.flush();
     }
 
     function collectTextContent() {
@@ -2776,13 +2774,10 @@ class PartialEvaluator {
           case OPS.beginText:
             textState.setTextLineMatrix(IDENTITY_MATRIX);
             resetTextMatrix();
-            textMarkedContentLevel = markedContentLevel;
+            textMarkedContentLevel = markedContentStack.length;
             break;
           case OPS.endText:
-            if (
-              textMarkedContentLevel !== null &&
-              markedContentLevel > textMarkedContentLevel
-            ) {
+            if (textMarkedContentLevel !== null) {
               closeMarkedContent(textMarkedContentLevel);
             }
             textMarkedContentLevel = null;
@@ -3018,8 +3013,6 @@ class PartialEvaluator {
             return;
           case OPS.beginMarkedContent:
           case OPS.beginMarkedContentProps: {
-            textRuns.flush();
-            markedContentLevel++;
             const hasProps = fn === OPS.beginMarkedContentProps;
             const props =
               hasProps && (!actualText || enableMarkedContent)
@@ -3029,34 +3022,44 @@ class PartialEvaluator {
               enableMarkedContent || structActualTexts
                 ? props?.get("MCID")
                 : null;
+            const tag = args[0] instanceof Name ? args[0].name : null;
+            const hasMcid = Number.isInteger(mcid);
+            // The text layer uses markers for structure content and artifacts.
+            const emitMarkedContent =
+              enableMarkedContent && (hasMcid || tag === "Artifact");
+            const level = markedContentStack.length + 1;
             if (!actualText) {
               const entry = structActualTexts?.get(mcid);
               actualText = textExtraction.createActualText(
                 entry?.text ?? props?.get("ActualText"),
-                markedContentLevel,
+                level,
                 enableNormalization,
                 entry
               );
             }
-            if (enableMarkedContent) {
-              const tag = args[0] instanceof Name ? args[0].name : null;
-              if (hasProps) {
-                textContent.items.push({
-                  type: "beginMarkedContentProps",
-                  id: Number.isInteger(mcid)
-                    ? `${self.idFactory.getPageObjId()}${markedContentScope}_mc${mcid}`
-                    : null,
-                  tag,
-                });
-              } else {
-                textContent.items.push({ type: "beginMarkedContent", tag });
-              }
+            if (emitMarkedContent || actualText?.level === level) {
+              textRuns.flush();
+            }
+            markedContentStack.push(emitMarkedContent);
+            if (!emitMarkedContent) {
+              break;
+            }
+            if (hasProps) {
+              textContent.items.push({
+                type: "beginMarkedContentProps",
+                id: hasMcid
+                  ? `${self.idFactory.getPageObjId()}${markedContentScope}_mc${mcid}`
+                  : null,
+                tag,
+              });
+            } else {
+              textContent.items.push({ type: "beginMarkedContent", tag });
             }
             break;
           }
           case OPS.endMarkedContent:
             // Ignore unmatched EMC operators (issue 15629).
-            closeMarkedContent(Math.max(0, markedContentLevel - 1));
+            closeMarkedContent(Math.max(0, markedContentStack.length - 1));
             break;
         } // switch
       } // while
@@ -3311,7 +3314,9 @@ class PartialEvaluator {
       }
       // b) Look up the character name in the Adobe Glyph List (see the
       //    Bibliography) to obtain the corresponding Unicode value.
-      let unicode = glyphsUnicodeMap[glyphName];
+      const glyphBaseName = glyphName.split(".", 1)[0];
+      let unicode =
+        glyphsUnicodeMap[glyphName] ?? glyphsUnicodeMap[glyphBaseName];
       if (unicode !== undefined) {
         toUnicode.set(+charcode, String.fromCharCode(unicode));
         continue;
@@ -3319,59 +3324,69 @@ class PartialEvaluator {
       // (undocumented) c) Few heuristics to recognize unknown glyphs
       // NOTE: Adobe Reader does not do this step, but OSX Preview does
       let code = 0;
-      switch (glyphName[0]) {
-        case "G": // Gxx glyph
-          if (glyphName.length === 3) {
-            code = parseInt(glyphName.substring(1), 16);
-          }
-          break;
-        case "g": // g00xx glyph
-          if (glyphName.length === 5) {
-            code = parseInt(glyphName.substring(1), 16);
-          }
-          break;
-        case "C": // Cdd{d} glyph
-        case "c": // cdd{d} glyph
-          if (glyphName.length >= 3 && glyphName.length <= 4) {
-            const codeStr = glyphName.substring(1);
-
-            if (forceGlyphs) {
-              code = parseInt(codeStr, 16);
-              break;
+      for (const name of [glyphName, glyphBaseName]) {
+        switch (name[0]) {
+          case "G": // Gxx glyph
+            if (name.length === 3) {
+              code = parseInt(name.substring(1), 16);
             }
-            // Normally the Cdd{d}/cdd{d} glyphName format will contain
-            // regular, i.e. base 10, charCodes (see issue4550.pdf)...
-            code = +codeStr;
-
-            // ... however some PDF generators violate that assumption by
-            // containing glyph, i.e. base 16, codes instead.
-            // In that case we need to re-parse the *entire* encoding to
-            // prevent broken text-selection (fixes issue9655_reduced.pdf).
-            if (Number.isNaN(code) && Number.isInteger(parseInt(codeStr, 16))) {
-              return this._simpleFontToUnicode(
-                properties,
-                /* forceGlyphs */ true
-              );
+            break;
+          case "g": // g00xx glyph
+            if (name.length === 5) {
+              code = parseInt(name.substring(1), 16);
             }
-          }
+            break;
+          case "C": // Cdd{d} glyph
+          case "c": // cdd{d} glyph
+            if (name.length >= 3 && name.length <= 4) {
+              const codeStr = name.substring(1);
+
+              if (forceGlyphs) {
+                code = parseInt(codeStr, 16);
+                break;
+              }
+              // Normally the Cdd{d}/cdd{d} glyphName format will contain
+              // regular, i.e. base 10, charCodes (see issue4550.pdf)...
+              code = +codeStr;
+
+              // ... however some PDF generators violate that assumption by
+              // containing glyph, i.e. base 16, codes instead.
+              // In that case we need to re-parse the *entire* encoding to
+              // prevent broken text-selection (fixes issue9655_reduced.pdf).
+              if (
+                Number.isNaN(code) &&
+                Number.isInteger(parseInt(codeStr, 16))
+              ) {
+                return this._simpleFontToUnicode(
+                  properties,
+                  /* forceGlyphs */ true
+                );
+              }
+            }
+            break;
+          case "u": // 'uniXXXX'/'uXXXX{XX}' glyphs
+            unicode = getUnicodeForGlyph(name, glyphsUnicodeMap);
+            if (unicode !== -1) {
+              code = unicode;
+            }
+            break;
+          default:
+            // Support (some) non-standard ligatures.
+            switch (name) {
+              case "f_h":
+              case "f_t":
+              case "T_h":
+                toUnicode.set(+charcode, name.replaceAll("_", ""));
+                code = Infinity; // Break the loop, using an invalid code.
+            }
+            break;
+        }
+
+        if (code > 0) {
           break;
-        case "u": // 'uniXXXX'/'uXXXX{XX}' glyphs
-          unicode = getUnicodeForGlyph(glyphName, glyphsUnicodeMap);
-          if (unicode !== -1) {
-            code = unicode;
-          }
-          break;
-        default:
-          // Support (some) non-standard ligatures.
-          switch (glyphName) {
-            case "f_h":
-            case "f_t":
-            case "T_h":
-              toUnicode.set(+charcode, glyphName.replaceAll("_", ""));
-              continue;
-          }
-          break;
+        }
       }
+
       if (code > 0 && code <= 0x10ffff && Number.isInteger(code)) {
         // If `baseEncodingName` is one the predefined encodings, and `code`
         // equals `charcode`, using the glyph defined in the baseEncoding
