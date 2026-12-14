@@ -5395,24 +5395,6 @@ page 1 / 3`);
       await loadingTask.destroy();
     });
 
-    it("positions text after an overprinted accent in the text layer", async function () {
-      const loadingTask = getDocument(tracemonkeyGetDocumentParams);
-      const pdfDoc = await loadingTask.promise;
-      const pdfPage = await pdfDoc.getPage(2);
-      const { items } = await pdfPage.getTextContent(
-        unnormalizedTextLayerOptions
-      );
-
-      const index = items.findIndex(({ str }) => str === "a na\u00a8");
-      const item = items[index + 1];
-      expect(item.str).toMatch(/^\u0131ve implementation, inner loops/);
-      expect(item.transform[4]).toBeCloseTo(69.6272, 4);
-      expect(item.letterSpacing).toBeDefined();
-      expect(items[index].hasEOL).toBeFalse();
-
-      await loadingTask.destroy();
-    });
-
     describe("text layer extraction", function () {
       let loadingTask;
       async function loadPage(params, pageNumber = 1) {
@@ -5439,32 +5421,31 @@ page 1 / 3`);
         }
       }
 
+      function checkText(pdfPage, expected, options) {
+        return checkTextItems(
+          pdfPage,
+          items => {
+            const actual =
+              typeof expected === "string"
+                ? mergeText(items)
+                : items.map(({ type, str }) => type ?? str);
+            expect(actual).toEqual(expected);
+          },
+          options
+        );
+      }
+
       async function expectText(content, expected, font) {
-        const pdfPage = await loadTextPage(content, font);
-        await checkTextItems(pdfPage, items => {
-          expect(mergeText(items)).toBe(expected);
-        });
+        await checkText(await loadTextPage(content, font), expected);
       }
 
       async function expectTextWithAndWithoutMarkedContent(
         pdfPage,
         expectedText,
-        expectedItems
+        expectedWithMarkers = expectedText
       ) {
-        await checkTextItems(
-          pdfPage,
-          items => expect(mergeText(items)).toBe(expectedText),
-          { enableMarkedContent: false }
-        );
-        await checkTextItems(pdfPage, markedItems => {
-          if (expectedItems) {
-            expect(markedItems.map(({ type, str }) => type ?? str)).toEqual(
-              expectedItems
-            );
-          } else {
-            expect(mergeText(markedItems)).toBe(expectedText);
-          }
-        });
+        await checkText(pdfPage, expectedText, { enableMarkedContent: false });
+        await checkText(pdfPage, expectedWithMarkers);
       }
 
       it("streams page and form text together in order", async function () {
@@ -5551,17 +5532,254 @@ page 1 / 3`);
           .fill(asciiWidth)
           .concat(glyphs.map(([, width]) => width));
         const differences = glyphs.map(([name]) => `/${name}`).join(" ");
+        const encoding = differences
+          ? `<< /BaseEncoding /WinAnsiEncoding /Differences [${firstDifference} ${differences}] >>`
+          : "/WinAnsiEncoding";
         return {
           fontEntries:
             `/FirstChar ${firstChar} /LastChar ${firstChar + widths.length - 1} ` +
-            `/Widths [${widths.join(" ")}] /Encoding << /BaseEncoding /WinAnsiEncoding ` +
-            `/Differences [${firstDifference} ${differences}] >>`,
+            `/Widths [${widths.join(" ")}] /Encoding ${encoding}`,
         };
       }
       const hebrewGlyphs = ["uni05D0", "uni05D1", "uni05D2", "uni05D3"].map(
         name => [name, 500]
       );
       const hebrewFont = fontOptions(hebrewGlyphs, 500);
+      const acuteFont = fontOptions([["acute", 500]], 500);
+      const fixedWidthFont = fontOptions([], 500);
+      const combiningAcuteFont = fontOptions([["acutecomb", 0]], 500);
+
+      it("composes spacing accents overprinted by TeX", async function () {
+        const pdfPage = await loadPage(tracemonkeyGetDocumentParams, 2);
+        await checkTextItems(pdfPage, items => {
+          expect(mergeText(items)).toContain("a naïve implementation");
+        });
+      });
+
+      it("composes an overprinted accent at its letter's place", async function () {
+        // Draw the accent first on upright text, then last on reflected,
+        // sheared text with the accent raised and shifted to the left.
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 7.5 154 Td <80> Tj 2.5 -4 Td (e) Tj ET
+           q -1 0 0.6 1 60 0 cm
+           BT /F1 10 Tf 10 70 Td (l) Tj -2.5 3 Td <80> Tj ET Q`,
+          fontOptions([["acute", 500]], 250)
+        );
+        await checkTextItems(pdfPage, items => {
+          expect(
+            items.map(({ str, transform, width }) => [
+              str,
+              transform[4],
+              transform[5],
+              width,
+            ])
+          ).toEqual([
+            ["é", 10, 150, 5],
+            ["ĺ", 89.5, 70, 2.5],
+          ]);
+        });
+      });
+
+      it("composes the spacing accents of other scripts", async function () {
+        // Greek dialytika tonos contributes two marks. Arabic fatha stays
+        // combining after normalization.
+        await expectText(
+          `BT /F1 20 Tf 10 154 Td <80> Tj 0 -4 Td <81> Tj
+             0 -40 Td <82> Tj 0 4 Td <83> Tj
+           ET`,
+          "ΐ\nاَ",
+          fontOptions(
+            ["dieresistonos", "iota", "uni0627", "uniFE76"].map(name => [
+              name,
+              500,
+            ])
+          )
+        );
+      });
+
+      it("keeps a spacing accent which isn't painted over a letter", async function () {
+        // Beside, kerned off-center, on the left, and raised by a text rise.
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td (e) Tj <80> Tj
+             0 -20 Td [(e) 350 <80>] TJ
+             -3 -20 Td <80> Tj 3 0 Td (e) Tj
+             0 -20 Td (e) Tj 30 Ts 0 0 Td <80> Tj
+           ET`,
+          "e´\ne´\n´e\ne´",
+          acuteFont
+        );
+      });
+
+      it("extracts standard Unicode for legacy private-use glyph names", async function () {
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td <808182> Tj
+             0 -36 Td <83> Tj 0 -4 Td <81> Tj ET`,
+          "©ȷ\uF6BE\nĵ",
+          fontOptions(
+            ["copyrightserif", "dotlessj.alt", "uniF6BE", "circumflex"].map(
+              name => [name, 500]
+            )
+          )
+        );
+      });
+
+      it("keeps a spacing accent overprinted on an ActualText", async function () {
+        const replacement = "/Span << /ActualText (X) >> BDC (e) Tj EMC";
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td ${replacement} 0 0 Td <80> Tj
+             0 -40 Td <80> Tj 0 0 Td ${replacement}
+           ET`,
+          "X´\n´X",
+          acuteFont
+        );
+      });
+
+      it("keeps the letter spacing across an overprinted accent", async function () {
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 10 150 Td
+             [(a) -200 (b) -200 (e)] TJ 28 0 Td [<80> -200 (d)] TJ
+             -28 -40 Td [(a) -200 (b) -200 <80>] TJ 28 0 Td [(e) -200 (d)] TJ
+           ET`,
+          acuteFont
+        );
+        const { items } = await pdfPage.getTextContent(textLayerOptions);
+        expect(items.map(({ str }) => str)).toEqual(["abéd", "abéd"]);
+        for (const { letterSpacing } of items) {
+          expect(letterSpacing).toBeCloseTo(0.2);
+        }
+      });
+
+      it("drops the copies of the different kinds of fake bold text", async function () {
+        // Each line or column describes how it's drawn: the whole string or
+        // each glyph drawn again with a small shift. The Hebrew lines are drawn
+        // in visual order, or from right to left. Switching to vertical text
+        // doesn't end the line.
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("poor_man_bold.pdf", {
+            cMapUrl: CMAP_URL,
+            useWorkerFetch: false,
+          })
+        );
+        await checkText(
+          pdfPage,
+          `String drawn again with a shift
+Shadow drawn first, then the text
+String drawn three times like TeX pmb
+Copy in another text object
+Filled, then stroked again
+Each glyph drawn twice in a TJ
+Each glyph drawn three times
+Each glyph by its own Tj
+Each glyph shifted up and right
+מחרוזת כפולה
+מימין לשמאל
+כל אות פעמיים
+אות אחר אות縦の文字列を横にずらす
+縦の文字列を下にずらす
+各文字を二回描く
+各文字を別々に描く`
+        );
+      });
+
+      it("drops the glyphs drawn again to look bold", async function () {
+        // Draw the first "l" three times before advancing to the second "l".
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td
+             [(a) 475 (a) 25
+              (l) 475 (l) 525 (l)
+              (l) 475 (l) 25
+              (y)] TJ
+           ET`,
+          "ally",
+          fixedWidthFont
+        );
+      });
+
+      it("drops the glyphs and spaces drawn again by their own operators", async function () {
+        const copies = ["a", " ", "b"]
+          .map(char => `(${char}) Tj 0.5 0 Td (${char}) Tj`)
+          .join(" 9.5 0 Td ");
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td ${copies} ET`,
+          "a b",
+          fixedWidthFont
+        );
+      });
+
+      it("drops a string drawn again over itself", async function () {
+        // Reverse the shift on the second line and put the copy in an artifact.
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 11 149 Td (Hello World) Tj -1 1 Td (Hello World) Tj
+             -1 -41 Td /P <</MCID 0>> BDC (Hello) Tj EMC
+             1 -1 Td /Artifact BMC (Hello) Tj EMC ( World) Tj
+           ET`
+        );
+        await expectTextWithAndWithoutMarkedContent(
+          pdfPage,
+          "Hello World\nHello World"
+        );
+      });
+
+      it("drops a copied mark and keeps a mark from ActualText", async function () {
+        await expectText(
+          `BT /F1 20 Tf 10 150 Td (e) Tj <80> Tj 0.5 0 Td (e) Tj <80> Tj
+             -0.5 -40 Td ${showActualText("\u0301", "<80> Tj")}
+           ET`,
+          "e\u0301\n\u0301",
+          combiningAcuteFont
+        );
+      });
+
+      it("drops an RTL copy that crosses a marked-content boundary", async function () {
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 100 150 Td [<80> 1000 <81> 1000 <82> 1000 <83>] TJ
+             0.5 0 Td <80> Tj
+             /Artifact BMC -10 0 Td [<81> 1000 <82> 1000 <83>] TJ EMC
+           ET`,
+          hebrewFont
+        );
+        await expectTextWithAndWithoutMarkedContent(pdfPage, "אבגד");
+      });
+
+      it("drops a copy starting after a marked-content boundary", async function () {
+        // The copies, shifted forward, don't move back from the last glyph.
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 10 150 Td /P <</MCID 0>> BDC (A) Tj EMC
+             0.5 0 Td /Artifact BMC (A) Tj EMC
+           ET
+           BT /F1 20 Tf 100 110 Td /P <</MCID 1>> BDC [<80> 1000 <81>] TJ EMC
+             -0.5 0 Td /Artifact BMC [<80> 1000 <81>] TJ EMC
+           ET`,
+          hebrewFont
+        );
+        await expectTextWithAndWithoutMarkedContent(pdfPage, "A\nאב");
+      });
+
+      it("keeps the tagged text drawn over an artifact shadow", async function () {
+        // Assistive technology needs the tagged copy.
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf 11 149 Td /Artifact BMC (Hello) Tj EMC
+             -1 1 Td /P <</MCID 0>> BDC (Hello) Tj EMC
+           ET`
+        );
+        await expectTextWithAndWithoutMarkedContent(pdfPage, "Hello", [
+          "beginMarkedContent",
+          "Hello",
+          "endMarkedContent",
+          "beginMarkedContentProps",
+          "Hello",
+          "endMarkedContent",
+        ]);
+      });
+
+      it("keeps a glyph drawn again far from the first one", async function () {
+        // Shifted by half its width, or a line below.
+        await expectText(
+          "BT /F1 20 Tf 10 150 Td [(a) 250 (a)] TJ 0 -3 Td (a) Tj ET",
+          "aaa",
+          fixedWidthFont
+        );
+      });
 
       function expectSpaceWidths(item, styles, widths) {
         const { data, advanceScale } = styles[item.fontName].textLayerFont;
@@ -5698,32 +5916,91 @@ page 1 / 3`);
         expect(mergeText(markedItems)).toBe("foo CDE bar");
       });
 
-      it("fits single and multi-character replacements in a font used only by ActualText", async function () {
+      async function getActualTextContent(operators, glyphs) {
         const pdfPage = await loadTextPage(
-          "BT /F1 20 Tf 10 150 Td " +
-            `${showActualText("CDE", "[(A) -200 (B)] TJ")} 0 -30 Td ` +
-            `${showActualText("C", "(A) Tj")} ET`
+          `BT /F1 20 Tf 10 150 Td ${operators} ET`,
+          glyphs && fontOptions(glyphs)
         );
-
         const { items, styles } =
           await pdfPage.getTextContent(textLayerOptions);
-        const [ligature, replacement] = items.filter(({ str }) => str);
-        expect(ligature.str).toBe("CDE");
-        expect(ligature.width).toBeCloseTo(30.68, 2);
-        expect(ligature.textLayerLigature).toBeDefined();
-        expect(ligature.textLayerAdvance * 20).toBeCloseTo(ligature.width, 2);
+        const textItems = items.filter(({ str }) => str);
+        const { textLayerFont } = styles[textItems[0].fontName];
+        return { items: textItems, textLayerFont };
+      }
 
-        expect(replacement.str).toBe("C");
-        expect(replacement.width).toBeCloseTo(13.34, 2);
-        const { data, advanceScale } =
-          styles[replacement.fontName].textLayerFont;
+      function getActualTextFont({ data, advanceScale }) {
         const font = new FontTestData(data);
-        expect(
-          (font.getAdvance(replacement.str.codePointAt(0)) *
-            advanceScale *
-            20) /
-            1000
-        ).toBeCloseTo(replacement.width, 2);
+        const getAdvances = str =>
+          Array.from(
+            str,
+            char => font.getAdvance(char.codePointAt(0)) * advanceScale
+          );
+        return { font, getAdvances };
+      }
+
+      it("fits single and multi-character replacements in a font used only by ActualText", async function () {
+        const { items, textLayerFont } = await getActualTextContent(
+          `${showActualText("CDE", "[(A) -200 (B)] TJ")} 0 -30 Td ` +
+            showActualText("C", "(A) Tj")
+        );
+        expect(items.map(({ str }) => str)).toEqual(["CDE", "C"]);
+        expect(items[0].width).toBeCloseTo(30.68, 2);
+        expect(items[1].width).toBeCloseTo(13.34, 2);
+        const { getAdvances } = getActualTextFont(textLayerFont);
+        for (const { str, width, height } of items) {
+          expect((Math.sumPrecise(getAdvances(str)) * height) / 1000)
+            .withContext(str)
+            .toBeCloseTo(width, 2);
+        }
+        // D and E share what remains, so no ligature is needed.
+        expect(items[0].textLayerLigature).toBeUndefined();
+      });
+
+      it("gets the advances and kerning of the glyphs drawn for an ActualText", async function () {
+        const {
+          items: [item],
+          textLayerFont,
+        } = await getActualTextContent(
+          showActualText("AV", "1 Tc [<80> 100 <81>] TJ"),
+          [
+            ["A", 667],
+            ["V", 600],
+          ]
+        );
+        expect(item.str).toBe("AV");
+        expect(item.width).toBeCloseTo(24.34, 2);
+        const { font, getAdvances } = getActualTextFont(textLayerFont);
+        expect(getAdvances(item.str).map(Math.round)).toEqual([667, 600]);
+        font.expectKerningPairs([["A", "V", -100]]);
+        expect(item.textLayerLigature).toBeUndefined();
+        expect(item.letterSpacing).toBeCloseTo(0.05, 3);
+      });
+
+      it("gets the advances of the letters drawn by presentation forms for an ActualText", async function () {
+        // The final teh marbuta is drawn to the left of the initial kaf.
+        const {
+          items: [item],
+          textLayerFont,
+        } = await getActualTextContent(showActualText("كة", "<8180> Tj"), [
+          ["uniFEDB", 332],
+          ["uniFE94", 476],
+        ]);
+        expect(item.str).toBe("كة");
+        const { getAdvances } = getActualTextFont(textLayerFont);
+        expect(getAdvances(item.str).map(Math.round)).toEqual([332, 476]);
+      });
+
+      it("keeps the text layer font when a glyph has a negative advance", async function () {
+        const { items, textLayerFont } = await getActualTextContent(
+          `${showActualText("AB", "<8081> Tj")} 0 -30 Td <8081> Tj`,
+          [
+            ["A", -100],
+            ["B", 500],
+          ]
+        );
+        expect(items.map(({ str }) => str).join("")).toBe("ABAB");
+        expect(new Set(items.map(({ fontName }) => fontName)).size).toBe(1);
+        expect(textLayerFont).toBeDefined();
       });
 
       it("places ActualText on the first non-whitespace glyph when available", async function () {

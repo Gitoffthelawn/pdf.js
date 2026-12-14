@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-import { AbortException, normalizeUnicode } from "../shared/util.js";
+import { AbortException, normalizeUnicode, Util } from "../shared/util.js";
 import {
   addLigature,
   getAdvanceCodePoints,
@@ -40,6 +40,7 @@ import {
   reorderBidiRuns,
 } from "./bidi.js";
 import { reverseRange } from "./core_utils.js";
+import { SpacingAccents } from "./accent_tables.js";
 import { stringToPDFString } from "./string_utils.js";
 
 // Check printable ASCII before the larger Unicode set.
@@ -65,6 +66,12 @@ const MAX_LINE_GAP = 2; // font heights
 // The runs of a line which the next run can be drawn next to.
 const MAX_LINE_RUNS = 32;
 const NON_SPACING_MARK = /^\p{Mn}+$/u;
+// A letter, but not a modifier letter such as the spacing accent "ˆ".
+const ACCENT_BASE = /^(?!\p{Lm})\p{L}\p{M}*$/u;
+// The slant of the letter can shift a raised accent sideways.
+const MAX_ACCENT_SLANT = 0.5;
+// The shift of a copy drawn over a glyph, e.g. to make it look bold.
+const MAX_OVERPRINT_SHIFT = 100; // thousandths of an em
 // Ends the line in the reading order of `layoutBidiLines`.
 const LINE_END = Symbol("line end");
 // The nested marked content reordered as one entry of a line.
@@ -162,19 +169,22 @@ function hasReflectedBaseline({ transform, vertical }) {
   );
 }
 
-// Project the distance between two origins onto a shared horizontal baseline.
-function getBaselineDistance(from, to, tolerance, length) {
-  const a = from[0],
-    b = from[1];
-  const dot = a * to[0] + b * to[1];
-  if (dot <= 0 || Math.abs(a * to[1] - b * to[0]) > 1e-6 * dot) {
+// Project the distance between two origins onto a shared baseline.
+function getBaselineDistance(from, to, tolerance, length, vertical = false) {
+  const axis = vertical ? 2 : 0;
+  const a = from[axis],
+    b = from[axis + 1],
+    c = to[axis],
+    d = to[axis + 1];
+  const dot = a * c + b * d;
+  if (dot <= 0 || Math.abs(a * d - b * c) > 1e-6 * dot) {
     return NaN;
   }
   const dx = to[4] - from[4],
     dy = to[5] - from[5];
   length ??= b === 0 ? Math.abs(a) : Math.hypot(a, b);
   return Math.abs(a * dy - b * dx) <= length * tolerance
-    ? (a * dx + b * dy) / length
+    ? (a * dx + b * dy) / (vertical ? -length : length)
     : NaN;
 }
 
@@ -322,11 +332,13 @@ class ActualText {
 
   #state;
 
-  constructor(text, level, collectCenters, state = null) {
+  constructor(text, level, collectCenters, state = null, drawnRuns = null) {
     this.text = text;
     this.level = level;
     this.#state = state;
     this.#positions = collectCenters ? { chars: [...text], centers: [] } : null;
+    // The drawn glyphs only give their metrics to the text layer font.
+    this.drawnRuns = drawnRuns;
   }
 
   addGlyph(
@@ -420,6 +432,7 @@ class ActualText {
   }
 
   emit(textRuns) {
+    this.drawnRuns?.flush();
     if (!this.#first || this.#state?.emitted) {
       return;
     }
@@ -470,7 +483,7 @@ class TextRuns {
   // text comes back to its baseline.
   #pendingBreak = null;
 
-  // The last runs flushed on the current line.
+  // The last horizontal runs flushed on the current line.
   #lineRuns = [];
 
   // Zero-advance RTL letters or a mark, held until the next glyph: some fonts
@@ -478,8 +491,14 @@ class TextRuns {
   // them.
   #zeroAdvance = [];
 
+  // The original of the last dropped glyph, used to find the rest of a copy.
+  #overprinted = null;
+
   // A run doesn't mix glyphs with and without the override.
   rtlOverride = false;
+
+  // Open artifact sequences hide their glyphs from assistive technology.
+  artifactDepth = 0;
 
   constructor(emit, textExtraction) {
     this.#emit = emit;
@@ -519,7 +538,8 @@ class TextRuns {
       charSpacing,
       spaceWidth,
       vertical,
-      /* lookAhead = */ singleGlyph
+      /* lookAhead = */ singleGlyph,
+      /* isActualText = */ true
     );
     const run = this.#run;
     if (run && !singleGlyph) {
@@ -547,7 +567,8 @@ class TextRuns {
     advance,
     charSpacing,
     spaceWidth,
-    vertical
+    vertical,
+    isActualText
   ) {
     const held = this.#zeroAdvance;
     const zeroAdvance =
@@ -624,6 +645,7 @@ class TextRuns {
       textRise,
       unicode,
       isUnicodeVisual,
+      isActualText,
       charSpacing,
       spaceWidth,
       space: this.#space,
@@ -696,7 +718,8 @@ class TextRuns {
         zero.charSpacing,
         zero.spaceWidth,
         /* vertical = */ false,
-        /* lookAhead = */ false
+        /* lookAhead = */ false,
+        zero.isActualText
       );
     }
     this.#space ||= space;
@@ -713,8 +736,20 @@ class TextRuns {
     charSpacing,
     spaceWidth,
     vertical,
-    lookAhead = true
+    lookAhead = true,
+    isActualText = false
   ) {
+    const overprinted = this.#overprinted;
+    if (
+      overprinted &&
+      advance === 0 &&
+      !isActualText &&
+      isZeroWidth(unicode) &&
+      overprinted.run.glyphs[overprinted.index].unicode.includes(unicode)
+    ) {
+      // A mark of the copy.
+      return;
+    }
     let held;
     if (
       (this.#zeroAdvance.length || (!vertical && advance === 0)) &&
@@ -729,7 +764,8 @@ class TextRuns {
         advance,
         charSpacing,
         spaceWidth,
-        vertical
+        vertical,
+        isActualText
       );
       if (held === false) {
         return;
@@ -772,6 +808,24 @@ class TextRuns {
       const along =
         ((x - prevTransform[4]) * pa + (y - prevTransform[5]) * pb) /
         baselineLength;
+      // The cursor can move back from the end of a glyph, e.g. to draw a
+      // spacing accent or a copy over a glyph.
+      const movesBack = along < -POSITION_TOLERANCE;
+      this.#overprinted =
+        !held && !isActualText && advance > 0
+          ? this.#findOverprint(
+              fontName,
+              transform,
+              unicode,
+              advance,
+              movesBack
+            )
+          : null;
+      if (this.#overprinted) {
+        // Keep the first drawn glyph, and the cursor after it.
+        this.#space = this.#trackingStart = false;
+        return;
+      }
       const lineShift = getLineShift(
         prevTransform,
         this.#prevTextRise,
@@ -784,18 +838,31 @@ class TextRuns {
       const shift = Math.abs(lineShift);
       const run = this.#run;
       const sameFontAndAxes = prevFontName === fontName && sameAxes;
-      if (
-        run &&
-        sameFontAndAxes &&
-        !this.#space &&
-        shift <= height &&
-        isZeroWidth(unicode)
-      ) {
+      const canAttach = run && sameFontAndAxes && !this.#space;
+      if (canAttach && shift <= height && isZeroWidth(unicode)) {
         // Keep the mark with its base for bidi and kerning. Preserve the
         // PDF advance and text-state spacing when the mark moves the cursor.
         base.unicode += unicode;
         base.advance += advance;
         base.charSpacing += charSpacing;
+        return;
+      }
+      if (
+        canAttach &&
+        !vertical &&
+        !held &&
+        !isActualText &&
+        !base.isActualText &&
+        this.#composeSpacingAccent(
+          transform,
+          textRise,
+          unicode,
+          isUnicodeVisual,
+          advance,
+          charSpacing,
+          along
+        )
+      ) {
         return;
       }
       // Some PDFs position each RTL glyph to the left of the previous one.
@@ -810,10 +877,8 @@ class TextRuns {
       const leftAdvance = rtl ? advance : base.advance;
       const leftSpacing = rtl ? charSpacing : base.charSpacing;
       const gap = (rtl ? -along : along) / prevScale - leftAdvance;
-      // The cursor can move back from the end of a glyph, e.g. when a
-      // spacing accent is overprinted on the next glyph. Allow rounding
-      // errors at the cutoff so a 200-unit TJ can still be kerning.
-      const movesBack = along < -POSITION_TOLERANCE;
+      // Allow rounding errors at the cutoff so a 200-unit TJ can still be
+      // kerning.
       const overlaps =
         gap + 1e-6 < Math.min(leftSpacing, 0) - MAX_GLYPH_OVERLAP;
       const pending = this.#pendingBreak;
@@ -909,6 +974,7 @@ class TextRuns {
       spaceWidth,
       vertical,
       rtlOverride: this.rtlOverride && !vertical,
+      isArtifact: this.artifactDepth > 0,
       leadingSpace,
       spaceOnRight,
       glyphs: [],
@@ -964,6 +1030,9 @@ class TextRuns {
       space,
       trackingStart
     );
+    if (isActualText) {
+      glyph.isActualText = true;
+    }
     if (mark) {
       glyph.unicode += mark.unicode;
       glyph.charSpacing += mark.charSpacing;
@@ -974,6 +1043,178 @@ class TextRuns {
     this.#prevGlyph = glyph;
     this.#prevTransform.set(transform);
     this.#prevTextRise = textRise;
+  }
+
+  // Find the original of a glyph drawn again to fake bold text or a shadow.
+  #findOverprint(fontName, transform, unicode, advance, movesBack) {
+    const tolerance = Math.min(MAX_OVERPRINT_SHIFT, advance / 4);
+    // A copy can repeat the last matched glyph or advance in either direction
+    // through the run.
+    const overprinted = this.#overprinted;
+    const match =
+      (overprinted &&
+        this.#findOverprintInRun(
+          overprinted.run,
+          fontName,
+          transform,
+          unicode,
+          advance,
+          tolerance,
+          overprinted.index
+        )) ??
+      this.#findOverprintInRun(
+        this.#run,
+        fontName,
+        transform,
+        unicode,
+        advance,
+        tolerance
+      );
+    // The original can be in a run flushed at a marked-content boundary. Look
+    // for it when the glyph moves back or starts a run.
+    if (match || (!movesBack && this.#run)) {
+      return match;
+    }
+    const lineRuns = this.#lineRuns;
+    for (let i = lineRuns.length - 1; i >= 0; i--) {
+      const original = this.#findOverprintInRun(
+        lineRuns[i],
+        fontName,
+        transform,
+        unicode,
+        advance,
+        tolerance
+      );
+      if (original) {
+        return original;
+      }
+    }
+    return null;
+  }
+
+  // Only the glyphs next to `previousIndex` are checked, when it's defined.
+  #findOverprintInRun(
+    run,
+    fontName,
+    transform,
+    unicode,
+    advance,
+    tolerance,
+    previousIndex
+  ) {
+    if (
+      !run ||
+      run.fontName !== fontName ||
+      run.isActualText ||
+      // Keep the visible text drawn over an artifact shadow.
+      (run.isArtifact && this.artifactDepth === 0) ||
+      !hasSameAxes(run.transform, transform)
+    ) {
+      return null;
+    }
+    const { glyphs, scale } = run;
+    const offset =
+      getBaselineDistance(
+        run.transform,
+        transform,
+        tolerance * scale,
+        1000 * scale,
+        run.vertical
+      ) / scale;
+    const first = glyphs[0].offset;
+    const last = glyphs.at(-1).offset;
+    if (
+      Number.isNaN(offset) ||
+      offset < Math.min(first, last) - tolerance ||
+      offset > Math.max(first, last) + tolerance
+    ) {
+      return null;
+    }
+    let start = 0,
+      end = glyphs.length;
+    if (previousIndex !== undefined) {
+      start = Math.max(0, previousIndex - 1);
+      end = Math.min(end, previousIndex + 2);
+    }
+    for (let index = end - 1; index >= start; index--) {
+      const glyph = glyphs[index];
+      if (
+        Math.abs(glyph.offset - offset) <= tolerance &&
+        Math.abs(glyph.advance - advance) < 1 &&
+        !glyph.isActualText &&
+        glyph.unicode.startsWith(unicode)
+      ) {
+        return { run, index };
+      }
+    }
+    return null;
+  }
+
+  // Compose a spacing accent with the letter it's painted over, in either draw
+  // order.
+  #composeSpacingAccent(
+    transform,
+    textRise,
+    unicode,
+    isUnicodeVisual,
+    advance,
+    charSpacing,
+    along
+  ) {
+    const run = this.#run;
+    const previous = this.#prevGlyph;
+    const prevTransform = this.#prevTransform;
+    const previousAccent = SpacingAccents.get(previous.unicode);
+    const accent = previousAccent ?? SpacingAccents.get(unicode);
+    if (!accent) {
+      return false;
+    }
+    let letter = previousAccent ? unicode : previous.unicode;
+    if (!ACCENT_BASE.test(letter)) {
+      return false;
+    }
+
+    // Both glyphs share the same axes. Measure their separation in text space
+    // so rotation, reflection, and shear do not affect the overlap test.
+    const origin = [transform[4], transform[5]];
+    Util.applyInverseTransform(origin, prevTransform);
+    const centerOffset = 1000 * origin[0] + (advance - previous.advance) / 2;
+    const rise = (previousAccent ? -1000 : 1000) * origin[1];
+    const letterAdvance = previousAccent ? advance : previous.advance;
+    const tolerance = letterAdvance / 4 + Math.max(0, rise) * MAX_ACCENT_SLANT;
+    if (!(Math.abs(rise) <= 500 && Math.abs(centerOffset) <= tolerance)) {
+      return false;
+    }
+    if (previousAccent) {
+      // Give the accent's glyph the letter's position and metrics.
+      if (run.glyphs.length === 1) {
+        if (run.leadingSpace) {
+          run.leadingSpace.width = Math.max(0, run.leadingSpace.width + along);
+        }
+        run.transform.set(transform);
+      } else {
+        previous.offset += along / run.scale;
+      }
+      previous.advance = advance;
+      previous.charSpacing = charSpacing;
+      previous.isUnicodeVisual = isUnicodeVisual;
+      prevTransform.set(transform);
+      this.#prevTextRise = textRise;
+    }
+    // Positioning the accent doesn't start a tracking measurement.
+    this.#trackingStart = false;
+    const [marks, above] = accent;
+    // An accent above a dotless i or j replaces the dot.
+    if (above) {
+      letter = letter.replace("\u0131", "i").replace("\u0237", "j");
+    }
+    previous.unicode = (letter + marks).normalize("NFC");
+    this.#textExtraction.addReplacementGlyph(
+      run.fontName,
+      previous.unicode,
+      previous.advance
+    );
+    return true;
   }
 
   // Text without glyphs, e.g. an empty line in a form field, can end a line.
@@ -1039,6 +1280,9 @@ class TextRuns {
           glyphs[i].trackingStart = glyphs[i + 1]?.trackingStart ?? false;
         }
         glyphs.reverse();
+        if (this.#overprinted?.run === run) {
+          this.#overprinted.index = glyphs.length - 1 - this.#overprinted.index;
+        }
       }
       if (run.spaceOnRight !== null) {
         run.leadingSpace = getSpaceOnRight(run, lineRuns);
@@ -1072,7 +1316,7 @@ class TextRuns {
   reset() {
     this.settlePendingBreak();
     this.flush();
-    this.#prevRun = this.#prevGlyph = null;
+    this.#prevRun = this.#prevGlyph = this.#overprinted = null;
     this.#lineRuns.length = 0;
     this.#space = false;
   }
@@ -1630,6 +1874,21 @@ function layoutRun(entry, font, items) {
   ) {
     layoutSpan(entry, font, items, 0, last, visualText);
     return;
+  }
+
+  if (run.isActualText) {
+    // Keep the individual advances when they fit with the PDF's character
+    // spacing. A span-wide ligature would split selection evenly.
+    const { advance, charSpacing } = glyphs[0];
+    const codePoints = [];
+    const width =
+      getTextAdvance(item.str, font, codePoints) +
+      (codePoints.length - 1) * charSpacing;
+    if (Math.abs(width - advance) <= POSITION_TOLERANCE / run.scale) {
+      item.letterSpacing = charSpacing / 1000;
+      items.push(item);
+      return;
+    }
   }
 
   // Keep the feature local to the PDF glyph. The same text can also be
@@ -2690,40 +2949,50 @@ class TextExtraction {
       .replaceAll(/\p{Cc}/gu, "");
     // Preserve the drawn text for format-only replacements, e.g. a
     // discretionary hyphen needed by Find.
-    return /^\p{Cf}+$/u.test(text)
-      ? null
-      : new ActualText(
-          enableNormalization ? normalizeUnicode(text) : text,
-          level,
-          !!this.#intersector,
-          state
-        );
+    if (/^\p{Cf}+$/u.test(text)) {
+      return null;
+    }
+    return new ActualText(
+      enableNormalization ? normalizeUnicode(text) : text,
+      level,
+      !!this.#intersector,
+      state,
+      text && this.fonts
+        ? new TextRuns(run => this.#prepareRun(run), this)
+        : null
+    );
+  }
+
+  #prepareRun(run, intersector = null) {
+    if (!run.glyphs) {
+      if (run.hasEOL) {
+        intersector?.addExtraChar("\n");
+      }
+      return null;
+    }
+    const { fonts } = this;
+    const font = this.#fonts.get(run.fontName);
+    const unmirrored = hasReflectedBaseline(run);
+    inferSpaces(run, fonts, font, unmirrored);
+    if (intersector) {
+      intersectRun(intersector, run);
+      return null;
+    }
+    return getBidiRun(run, unmirrored, fonts, font);
   }
 
   collect(chunk) {
     this.chunkCount++;
-    const { fonts } = this;
     const intersector = this.#intersector;
     const { items, styles, lang } = chunk;
     for (let i = 0, ii = items.length; i < ii; i++) {
       const run = items[i];
-      if (!run.glyphs) {
-        if (run.hasEOL) {
-          intersector?.addExtraChar("\n");
-        }
-        continue;
+      const entry = this.#prepareRun(run, intersector);
+      if (entry) {
+        run.bidiRun = entry;
+        items[i] = entry;
+        this.#hasRTL ||= entry.item.dir === "rtl" || entry.bidiContext?.hasRTL;
       }
-      const font = this.#fonts.get(run.fontName);
-      const unmirrored = hasReflectedBaseline(run);
-      inferSpaces(run, fonts, font, unmirrored);
-      if (intersector) {
-        intersectRun(intersector, run);
-        continue;
-      }
-      const entry = getBidiRun(run, unmirrored, fonts, font);
-      run.bidiRun = entry;
-      items[i] = entry;
-      this.#hasRTL ||= entry.item.dir === "rtl" || entry.bidiContext?.hasRTL;
     }
     if (intersector) {
       return;
