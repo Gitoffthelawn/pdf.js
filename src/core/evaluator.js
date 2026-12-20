@@ -59,6 +59,7 @@ import {
 import {
   getGlyphsUnicodeForText,
   getUnicodeForGlyph,
+  getUnicodeForGlyphSequence,
   glyphUnicodeToString,
 } from "./unicode.js";
 import {
@@ -2616,7 +2617,7 @@ class PartialEvaluator {
         if (isWhitespace && !keepGlyphWhitespace) {
           textLayerFonts?.addGlyph(font, " ", extent);
           if (formatOnlyLevel === null) {
-            textRuns.addSpace();
+            textRuns.addSpace(getCurrentTextTransform(glyphTransform));
           }
         } else if (actualText ? replacement : !isInvisibleFormatMark) {
           let unicode =
@@ -2658,7 +2659,7 @@ class PartialEvaluator {
             if (unicode) {
               const space = actualText && isWhitespace;
               if (space) {
-                drawnRuns.addSpace();
+                drawnRuns.addSpace(transform);
               } else {
                 // Match the base letters used in the replacement.
                 if (
@@ -3379,6 +3380,12 @@ class PartialEvaluator {
         toUnicode.set(charCode, glyphUnicodeToString(unicode));
         continue;
       }
+      // Single characters still need the base encoding check below.
+      const sequence = getUnicodeForGlyphSequence(glyphBaseName);
+      if (sequence?.length > 1) {
+        toUnicode.set(charCode, sequence);
+        continue;
+      }
       // (undocumented) c) Few heuristics to recognize unknown glyphs
       // NOTE: Adobe Reader does not do this step, but OSX Preview does
       let code = 0;
@@ -3423,7 +3430,10 @@ class PartialEvaluator {
             }
             break;
           case "u": // 'uniXXXX'/'uXXXX{XX}' glyphs
-            code = getUnicodeForGlyph(name, glyphsUnicodeMap);
+            // The sequence is from the base name, e.g. uni0041 for uni0041.alt.
+            code =
+              sequence?.charCodeAt(0) ??
+              getUnicodeForGlyph(name, glyphsUnicodeMap);
             break;
           default:
             // Support (some) non-standard ligatures.

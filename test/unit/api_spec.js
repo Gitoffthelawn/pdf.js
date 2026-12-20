@@ -5412,6 +5412,12 @@ page 1 / 3`);
         return loadPage({ data: buildTextPdf(content, options) });
       }
 
+      function loadToUnicodeTextPage(content, mappings, encoding) {
+        return loadPage({
+          data: buildToUnicodeTextPdf(content, mappings, encoding),
+        });
+      }
+
       async function checkTextItems(pdfPage, check, options) {
         for (const includeTextLayerFonts of [false, true]) {
           const { items } = await pdfPage.getTextContent({
@@ -5495,14 +5501,87 @@ LMRoman10: STRASSE`
       });
 
       it("preserves mapped whitespace and moves other mapped controls to private use", async function () {
-        const pdfPage = await loadPage({
-          data: buildToUnicodeTextPdf("BT /F1 20 Tf 10 150 Td (aXbYcZ) Tj ET", [
+        const pdfPage = await loadToUnicodeTextPage(
+          "BT /F1 20 Tf 10 150 Td (aXbYcZ) Tj ET",
+          [
             ["X", "\t"],
             ["Y", "\x01"],
             ["Z", "\u009f"],
-          ]),
-        });
+          ]
+        );
         await checkText(pdfPage, "a b\u{100001}c\u{10009f}");
+      });
+
+      it("ignores the glyphs mapped to U+0000 around kashida strokes", async function () {
+        // As in ar.pdf, blank glyphs surround the kashida stroke and TJ moves
+        // the cursor back over them. Code 1 is unassigned in WinAnsiEncoding.
+        // The letters are drawn from left to right: meem, seen, beh.
+        const pdfPage = await loadToUnicodeTextPage(
+          "BT /F1 20 Tf 10 150 Td [(a\\001) 556 (\\001b\\001)] TJ ET " +
+            "1 w 32.24 150 m 33.24 150 l S " +
+            "BT /F1 20 Tf 27.68 150 Td (\\001c) Tj ET",
+          [
+            ["\x01", "\0"],
+            ["a", "م"],
+            ["b", "س"],
+            ["c", "ب"],
+          ]
+        );
+        await checkTextItems(pdfPage, items => {
+          expect(items.map(({ str, dir }) => [str, dir])).toEqual([
+            ["بسم", "rtl"],
+          ]);
+        });
+      });
+
+      it("takes the characters of the glyphs mapped to U+0000 from the font", async function () {
+        // The ToUnicode map gives U+0000 for the mathematical italic letters,
+        // which are in the Unicode cmap of the embedded Cambria Math font.
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("issue13193.pdf")
+        );
+        await checkText(pdfPage, "∘∠⊥𝐴𝐵𝐶𝐷𝐸𝐹𝐺𝐻𝑀𝑂𝑅𝑆𝑎𝑏𝑐𝑚−△");
+      });
+
+      it("recovers U+0000 mappings from the encoding and respects .notdef", async function () {
+        const pdfPage = await loadToUnicodeTextPage(
+          "BT /F1 20 Tf 10 150 Td (ABCXYZ) Tj ET",
+          [
+            ["B", "\0"],
+            ["Y", "\0"],
+          ],
+          "<< /BaseEncoding /WinAnsiEncoding /Differences [89 /.notdef] >>"
+        );
+        await checkText(pdfPage, "ABCX Z");
+      });
+
+      it("mirrors the characters of the glyphs mapped to U+0000 as drawn", async function () {
+        // The parenthesis is drawn on the left of the RTL letters.
+        const pdfPage = await loadToUnicodeTextPage(
+          "BT /F1 20 Tf 10 150 Td (\\)ba) Tj ET",
+          [
+            [")", "\0"],
+            ["a", "א"],
+            ["b", "ב"],
+          ]
+        );
+        await checkText(pdfPage, "אב(");
+      });
+
+      it("takes the characters of the glyphs mapped to U+0000 from their names", async function () {
+        // The ToUnicode map of the embedded CMSY8 font gives U+0000 for its
+        // circlecopyrt glyph.
+        const pdfPage = await loadPage(buildGetDocumentParams("issue7014.pdf"));
+        await checkTextItems(pdfPage, items => {
+          expect(mergeText(items)).toContain("Copyright c© 2009 ACM");
+        });
+      });
+
+      it("keeps a character for the char code 0 without a ToUnicode map", async function () {
+        const pdfPage = await loadPage(buildGetDocumentParams("issue5377.pdf"));
+        await checkTextItems(pdfPage, items => {
+          expect(mergeText(items)).toContain("\u{100000} \u{100001} ￾");
+        });
       });
 
       async function expectTextWithAndWithoutMarkedContent(
@@ -5718,6 +5797,17 @@ LMRoman10: STRASSE`
            ET`,
           "e´\ne´\n´e\ne´",
           acuteFont
+        );
+      });
+
+      it("uses the base encoding when a uniXXXX name repeats the character code", async function () {
+        await expectText(
+          "BT /F1 20 Tf 10 150 Td <8081> Tj ET",
+          "€A",
+          fontOptions([
+            ["uni0080", 500],
+            ["uni0041", 500],
+          ])
         );
       });
 
@@ -7300,6 +7390,83 @@ Each glyph shifted up and right
             "-40 0 Td [<82> 1000 <83>] TJ ET",
           "אב 12 גד",
           hebrewFont
+        );
+      });
+
+      it("maps the ligatures named after their characters (issue 919)", async function () {
+        const pdfPage = await loadPage(
+          buildGetDocumentParams("issue919.pdf"),
+          5
+        );
+        // The font names its lam-alef ligatures but omits them from ToUnicode.
+        await checkTextItems(pdfPage, items => {
+          const text = mergeText(items);
+          expect(text).toContain("على الأخص باستلام");
+          expect(text).toContain("بالإشارة ھنا أن شركة");
+        });
+      });
+
+      async function expectRtlLines(expected, ...lines) {
+        const content = lines
+          .map((line, i) => `1 0 0 1 160 ${150 - 30 * i} Tm ${line}`)
+          .join(" ");
+        const pdfPage = await loadTextPage(
+          `BT /F1 20 Tf ${content} ET`,
+          hebrewFont
+        );
+        await expectTextWithAndWithoutMarkedContent(
+          pdfPage,
+          Array(lines.length).fill(expected).join("\n")
+        );
+      }
+
+      it("keeps a split RTL word and parentheses in reading order across runs", async function () {
+        // Keep the glyph origins fixed while splitting "Tools)" between runs.
+        const line = tools =>
+          `<8180> Tj -30 0 Td <208382> Tj ${tools} -10 0 Td <28> Tj`;
+        const whole = line("-70 0 Td [(Tools) <29>] TJ");
+        const split = line(
+          "-40 0 Td [(ls) <29>] TJ -10 0 Td (o) Tj -20 0 Td (To) Tj"
+        );
+        await expectRtlLines(
+          "אבגד (Tools)",
+          `/P <</MCID 0>> BDC ${whole} EMC`,
+          `/Artifact BMC ${split} EMC`,
+          line("-20 0 Td <29> Tj -30 0 Td (ols) Tj -20 0 Td (To) Tj")
+        );
+      });
+
+      // The Latin letters at both ends would otherwise suggest an LTR base.
+      const mixedRtl = "(B) Tj -20 0 Td <8180> Tj -10 0 Td (A) Tj";
+
+      it("uses the order of directional sequences on a rotated baseline", async function () {
+        // Drawing both Latin letters first gives no consistent direction.
+        await expectText(
+          `BT /F1 20 Tf 0 1 -1 0 100 100 Tm ${mixedRtl} ` +
+            "0 1 -1 0 130 100 Tm (B) Tj -30 0 Td (A) Tj /F1 10 Tf 200 Tz <8180> Tj ET",
+          "BאבA\nAאבB",
+          hebrewFont
+        );
+      });
+
+      it("uses the order of directional sequences inside marked content", async function () {
+        // The line and the span must each get their own RTL base.
+        await expectRtlLines(
+          "גד BאבA",
+          `<8382> Tj /Span <</MCID 0>> BDC -30 0 Td ${mixedRtl} EMC`
+        );
+      });
+
+      it("keeps an explicit space on the left of a split RTL word", async function () {
+        // The two halves of אבגד touch. Vary only the space to their left.
+        const line = (before, adjustment, after = 20) =>
+          `<8180> Tj -${before} 0 Td [( ) ${adjustment} <8382>] TJ -${after} 0 Td <8180> Tj`;
+        await expectRtlLines(
+          "אבגד אב",
+          line(21, 450), // 1 pt gap
+          line(20, 500), // cancelled advance
+          line(41, -550), // wider than one em
+          line(10, 1000, 30) // space at the midpoint of the run
         );
       });
 
